@@ -15,6 +15,31 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.10.0 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.9: programs and
+`.kkc` files work unchanged. The debuggers know about tasks: two of the
+known limits of v1.9.0 are gone.
+
+- `kukel debug`: where it stops names the task (`busy at p.kkl:3, task
+  1 (worker)`), `bt` starts with the task whose calls it shows, and a new
+  command `tasks` lists the tasks that have not ended, with their state
+  (running, ready, waiting, not started) and line. Q121.
+- Fixed: `step`, `next` and `finish` in a program with tasks compared the
+  frame depths of whichever task ran next, so they could stop in another
+  task. They now stay in the task where the program stopped, until it
+  ends; a breakpoint in another task still stops (also in `kukel dap`).
+  Q121.
+- `kukel dap`: each task is a thread for the editor (`main` is thread 1,
+  task *n* thread *n*+1, named `task 1 (worker)`), the stop names the
+  task's thread, and the stack, variables, expressions and changing a
+  variable work in every task, also one that waits. docs/debugging.md.
+  Q121.
+- `.gitignore`: `tmp/` (files left for a person to read or run).
+
+Still as in v1.9.0: `kukel profile` samples the task that runs, and
+`-cpu` counts a task's wait for a Go function as running time.
+
 ## v1.9.0 (2026-11-28)
 
 Syntax version 12 and bytecode format 13, as in v1.8: programs and `.kkc`
