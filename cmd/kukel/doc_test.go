@@ -134,7 +134,10 @@ func TestFencesIndented(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && path != "../.." && (strings.HasPrefix(d.Name(), ".") || d.Name() == "dist" || d.Name() == "bin" || d.Name() == "node_modules") {
+		// A directory whose name starts with _ is left out as go does: the
+		// temporary ones of TestBookletGoPrograms (booklet_test.go), which
+		// may vanish while this walks, when go test runs both at once.
+		if d.IsDir() && path != "../.." && (strings.HasPrefix(d.Name(), ".") || strings.HasPrefix(d.Name(), "_") || d.Name() == "dist" || d.Name() == "bin" || d.Name() == "node_modules") {
 			return filepath.SkipDir
 		}
 		if !d.IsDir() && strings.HasSuffix(path, ".md") {
