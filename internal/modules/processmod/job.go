@@ -119,6 +119,35 @@ func (c *capture) value() value.Value {
 	return value.MakeString(c.b.String())
 }
 
+// lockedWriter lets the programs of a pipeline share a writer: os/exec
+// copies each program's errors with a goroutine of its own, and the
+// interpreter's standard error (a bytes.Buffer of a Go program that embeds
+// Kukel, or of a test) need not be safe for concurrent use.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// shared gives w for n programs to write to at the same time: w itself when
+// it is safe for that (a file, a pipe, a capture, nil, or one program),
+// else w behind a lock.
+func shared(w io.Writer, n int) io.Writer {
+	switch w.(type) {
+	case nil, *os.File, *capture:
+		return w
+	}
+	if n < 2 {
+		return w
+	}
+	return &lockedWriter{w: w}
+}
+
 // newJob sets the programs of argvs up with the options; a file that
 // cannot be opened gives run's map for that, as a program that cannot be
 // started does.
@@ -211,6 +240,7 @@ func newJob(env value.Env, argvs [][]string, o options) (*job, value.Value) {
 			return fail(err)
 		}
 		j.stderr = parent
+		w = shared(w, len(j.cmds))
 		for _, cmd := range j.cmds {
 			cmd.Stderr = w
 		}

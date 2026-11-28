@@ -363,6 +363,26 @@ main() {
 	}
 }
 
+// The programs of a pipeline share the interpreter's standard error, here
+// a strings.Builder, which is not safe for concurrent use: each program's
+// errors are copied by a goroutine of its own (go test -race).
+func TestProcPipeSharedStderr(t *testing.T) {
+	out, err := runProc(t, `use proc;
+h(args..) { return [@HELPER@, args..]; }
+main() {
+    local o = {"env": @HENV@, "out": "null"};
+    proc::pipe([h("err", "a1", "err", "a2", "err", "a3"), h("err", "b1", "err", "b2", "err", "b3"), h("err", "c1", "err", "c2", "err", "c3")], o);
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"a1", "a2", "a3", "b1", "b2", "b3", "c1", "c2", "c3"} {
+		if !strings.Contains(out, line+"\n") {
+			t.Errorf("%s missing from %q", line, out)
+		}
+	}
+}
+
 // A program before the last that PIPE ends (yes | head) is no failure.
 func TestProcPipeSIGPIPE(t *testing.T) {
 	if runtime.GOOS == "windows" {
