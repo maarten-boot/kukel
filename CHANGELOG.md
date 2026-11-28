@@ -15,6 +15,56 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.9.0 (2026-11-28)
+
+Syntax version 12 and bytecode format 13, as in v1.8: programs and `.kkc`
+files work unchanged. Tasks: functions that run at the same time in one
+interpreter, taking turns, with channels between them, so that a server
+can serve many connections, or a program wait for several things, without
+workers or callbacks. A program that makes no task runs as before.
+
+- Tasks: the module `task`. Q121, docs/future.md §16.
+  - `task::spawn(f, args...)` runs `f` as a task; `t->join()` gives its
+    result or throws the exception that ended it, `t->cancel()` throws a
+    `CancelledError` at its next wait (its `finally` blocks run),
+    `t->done()`, `t->id()`, `t->name()`. `task::current()`;
+    `main` is task 0.
+  - Channels: `task::chan([capacity])`, with `send`, `recv`, `close`,
+    `closed`, `len`, `cap`, and `for (local v in ch)` until it is closed.
+    `task::alt(chans [, timeout])` waits for the first of several.
+  - `task::pass()` lets the others run first (`yield` is a keyword),
+    `task::sleep(seconds)`.
+  - Tasks are cooperative: a task runs until it waits, so the code
+    between two waits is never interrupted by another task, and the tasks
+    share the program's objects without locks. When every task waits and
+    nothing can wake them, the waiting `main` gets a `DeadlockError`.
+  - When `main` returns, the program ends, and the tasks still running
+    with it, unless it waits for them: `return task::wait(code);`, or
+    `kukel run -tasks wait` (and `exec`), or `Options.WaitTasks` of the
+    Go API. An exception that ends a task nobody joins is written to
+    standard error when the program ends.
+  - A wait inside a call from Go (a `sort` comparator, a generator's
+    `next()`, an event handler) is a `TypeError`.
+- The functions of other modules that wait let the other tasks run
+  meanwhile: `time::sleep`, `readline`, reading files that wait (standard
+  input, pipes, terminals), `net` (connect, lookup, a connection's reads
+  and writes, `accept`, `starttls`, UDP `receive`), `proc` and `process`
+  (`run`, `pipe`, a program's `wait`), `worker` (`receive`, `wait`),
+  `zmq` (`connect`, `send`, `receive`), and `events::run()`. What a task
+  waited for when it is cancelled goes to the next read, `accept` or
+  `receive`. Still holding up all tasks: `zmq::poll`, `term`'s keys,
+  `tk`'s dialogs, a file's `lock`, opening a FIFO, and `p9`. Q121.
+- For Go modules: `native.Await`, `native.Busy` and `native.Resumed` wait
+  while other tasks run; docs/vm.md §4.15.
+- The VM keeps each task's stack, frames and handlers in a thread of its
+  own; measured as fast as v1.8 on the VM benchmarks. Q121.
+- Fixed: `proc::pipe` with standard error inherited wrote to it from
+  several goroutines at once (a race with a Go program's `bytes.Buffer`
+  as `Stderr`); now behind a lock.
+- Known limits: the debugger's `bt` in a task shows that task's calls
+  only, without saying which task; `kukel profile` samples the task that
+  runs, and `-cpu` counts a task's wait for a Go function as running time.
+
 ## v1.8.0 (2026-11-20)
 
 Syntax version 12 and bytecode format 13, as in v1.7: programs and `.kkc`
