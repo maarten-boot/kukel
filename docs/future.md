@@ -23,6 +23,7 @@ Contents:
 13. [A GUI for LMW-Synth over 9P](#13-a-gui-for-lmw-synth-over-9p) (a proposal, 2026-11-16)
 14. [Decimals: a type `decimal` in the language](#14-decimals-a-type-decimal-in-the-language) (a proposal, 2026-11-19)
 15. [Processes: a module `proc`](#15-processes-a-module-proc) (a proposal, 2026-11-19)
+16. [Tasks (green threads) and a register VM](#16-tasks-green-threads-and-a-register-vm) (a proposal, 2026-11-28)
 
 ---
 
@@ -2663,3 +2664,162 @@ small addition to that module made in the same step (15.8).
   *Answered (2026-11-19): as proposed.*
 - **F-79** The name: `proc` (proposed), `process`, or functions in `os`?
   *Answered (2026-11-19): as proposed.*
+
+---
+
+## 16. Tasks (green threads) and a register VM
+
+*A proposal (2026-11-28, TODO.md Q121). Decided by the user: keep the Go
+VM; cooperative tasks; a module `task` first; an option for what happens
+when `main` returns. The register VM is a later, separate step. The open
+questions of 16.8 were all answered as proposed the same day.*
+
+### 16.1 Background
+
+Compared with Dis (Inferno): Dis is a memory-to-memory machine with typed
+three-operand instructions, reference counting plus a mark-and-sweep for
+cycles, a JIT, cheap threads (progs) sharing one heap with channels and
+`alt` as instructions, and modules loaded at run time with a type-signature
+check. Compared with Lua 5: a register machine with fixed 32-bit
+instructions, register-or-constant operands, open upvalues closed on scope
+exit, a numeric `for` instruction, proper tail calls, coroutines with their
+own stacks, and no bytecode verifier. Kukel is a stack machine with dynamic
+values, Go's GC, a full verifier, inline caches, generators of one frame,
+and workers (a VM per goroutine, copied messages).
+
+Measured (one machine, one run each): fib(30) Kukel 0.107 s, Lua 5.4
+0.055 s, Erlang 0.008 s; a loop of 10^7 0.180 / 0.043 / 0.032 s; 10^6
+vector elements updated 10 times 0.640 / 0.113 / 1.46 s (Erlang `atomics`).
+Erlang or Elixir would bring processes, per-process GC, OTP supervision,
+hot code loading and distribution, but Kukel's mutable containers have no
+cheap form on BEAM, start-up costs 0.1 to 0.26 s, and embedding in Go and
+the Go modules would be lost: not pursued.
+
+### 16.2 What it is not
+
+- Not parallel: all tasks of a VM run on one goroutine. Parallelism stays
+  with workers (separate VMs, copied messages).
+- Not preemptive: a task runs until it waits, so code between two waits is
+  atomic with respect to other tasks. A task in an endless loop without a
+  wait holds the VM (the step limit and cancellation still stop it).
+- No new syntax at first: `spawn`, `chan` and `alt` keywords may follow
+  once the module has been used.
+
+### 16.3 The module `task`
+
+```
+use task;
+
+local t = task::spawn(f, a, b);       // runs f(a, b) as a new task; t is a task::Task
+local r = t->join();                  // its result, or throws its exception
+t->cancel();                          // a CancelledError in t at its next wait
+t->done();                            // true when it has ended
+task::yield();                        // let the other tasks run
+task::sleep(0.5);                     // wait without holding the VM (seconds)
+
+local ch = task::chan(10);            // buffered; task::chan() is unbuffered
+ch->send(x);                          // waits while full (unbuffered: until received)
+local v = ch->recv();                 // waits while empty; nil after close
+ch->close();
+for (local v in ch) { ... }           // until closed and drained
+
+local i, v = task::alt([ch1, ch2], timeout: 1.0);   // the first ready channel (F-83)
+```
+
+`task::current()` gives the running task; `task::waitall()` waits for all
+other tasks (also used by the "wait" option of 16.5).
+
+### 16.4 How it would be built
+
+1. **Thread state**: move the value stack, frames and try handlers out of
+   `VM` into a `Thread`; the VM holds one. No change in behaviour; every
+   test passes unchanged.
+2. **Generators on threads**: a generator is a thread resumed
+   synchronously, so the frame stays on its own stack instead of being
+   saved and restored (`internal/vm/generator.go`). Same semantics (F-82).
+3. **Scheduler**: a FIFO run queue, `spawn`, `join`, `yield`, channels.
+   A waiting task is parked; when no task can run, the scheduler waits on
+   timers and on wake-ups from goroutines (step 4). No runnable task, no
+   timer and no pending wait is a deadlock: `DeadlockError` in `main`.
+4. **Waiting Go functions**: a built-in that may block (`sleep`,
+   `readline`, `net`, `db`, `zmq`, `p9`, `proc`) returns a pending
+   operation; the VM runs it on a goroutine, parks the task, and a
+   completion message makes it runnable again. Outside tasks (only `main`)
+   it behaves as now. `events::run` becomes part of the scheduler.
+5. **Callbacks from Go** (`sort`'s comparator, `Env.Call`): a nested
+   execution on the Go stack cannot be parked, so a wait inside it is a
+   `TypeError` ("cannot wait inside a callback from Go"). Later the
+   prelude may define such built-ins in Kukel.
+6. The debugger lists tasks and switches between them; the profiler labels
+   them as it labels workers; the step limit counts all tasks; `exit` and
+   cancellation end all of them.
+
+### 16.5 When `main` returns
+
+Two behaviours: **end** (the other tasks are dropped, as in Go) or **wait**
+(the program ends when all tasks have ended, as in Python's non-daemon
+threads). Ways to choose (F-80):
+
+- **(a) in the program**, a special return value: `return task::wait();`
+  or `return task::wait(3);` (exit code 3 after the wait). Visible where it
+  matters; per run; keeps an int return as the exit code.
+- **(b) outside the program**: `kukel run -tasks wait|end`, the
+  environment, or an option of the Go API. The program does not change, so
+  the same program behaves differently depending on how it is started.
+- **(c) both**: (a) decides; (b) gives the default when the program
+  does not say. Proposed, with **end** as the default.
+
+`exit(code)` always ends at once. An uncaught exception in `main` ends the
+program in all cases.
+
+### 16.6 Register VM (later)
+
+Instructions of 64 bits: opcode (8), flags (8: B or C is a constant, the
+test negated), A, B, C (16 each), or A and a 32-bit jump. Registers are the
+frame's slots; temporaries are given out by the compiler like a stack.
+About 70 instructions: `MOVE`, `LOADK`, `LOADI`, arithmetic with
+register-or-constant operands and an immediate form (`ADDI`), compare and
+jump in one, `FORPREP`/`FORLOOP` for counting loops, `CALL`, `TAILCALL`
+(new), `RETURN`, member access with inline caches, `SELF`, indexing with an
+integer fast path. Captured locals stay in registers as open upvalues,
+closed (copied to the heap) by `CLOSE` at the end of their scope or loop
+iteration, instead of cells. Optional: try handlers as a table per function
+(no cost until a throw). The verifier gets simpler (no stack depths).
+Built as a second code generator, both back ends run against the whole test
+suite until the switch; bytecode format 14. Before that: profile, and try
+the cheap wins (bounds checks in the loop, more superinstructions).
+
+### 16.7 How it would be tested
+
+- Step 1: the existing suite, unchanged, plus the benchmarks (no slower).
+- Generators: the existing generator tests, unchanged.
+- Tasks: order of execution (FIFO, deterministic), unbuffered and buffered
+  channels, close, `for` over a channel, `join` of a failed task (the
+  exception and its trace), `cancel`, deadlock detection, `sleep` and
+  `alt` with timeouts, many tasks (10^5 spawned and joined), a wait inside
+  a `sort` comparator (the `TypeError`), the end/wait option of 16.5 in
+  every combination, the step limit and cancellation across tasks.
+- Waiting Go functions: `readline` and `net` in a task while another runs.
+- Fuzzing: the scheduler under the step limit with random spawns and
+  channel operations.
+
+### 16.8 Open questions
+
+- **F-80** When `main` returns: chosen in the program (`return
+  task::wait()`), outside it (`-tasks`, the Go API), or both with the
+  program deciding and **end** as the default (proposed)?
+  *Answered (2026-11-28): as proposed.*
+- **F-81** An exception in a task nobody joins: kept and printed on stderr
+  when the program ends (proposed), ends the program at once, or ignored?
+  Links and supervisors after Erlang could come later, written in Kukel.
+  *Answered (2026-11-28): as proposed.*
+- **F-82** Generators: keep them as they are, `yield` only in the
+  generator's own body (proposed), or full coroutines that yield from
+  nested calls?
+  *Answered (2026-11-28): as proposed.*
+- **F-83** `alt`: a function `task::alt(chans, timeout:)` returning the
+  index and the value (proposed), or wait for syntax?
+  *Answered (2026-11-28): as proposed.*
+- **F-84** Order: tasks first (16.4 steps 1 to 6), the register VM after
+  profiling (proposed), or the register VM first?
+  *Answered (2026-11-28): as proposed.*
