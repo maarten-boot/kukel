@@ -133,6 +133,13 @@ main() {
     task::spawn(fn() { for (local i = 0; i < 3; i++) { c->send(i * 10); task::pass(); } });
     for (local x in g(c)) println(x);
 }`, "0\n10\n20\n", 0},
+		{"waits again after a refused one", `
+main() {
+    for (local i = 0; i < 3; i++) {
+        try { sort([2, 1], fn(a, b) { task::pass(); return a < b; }); } catch (e) { println(e->kind); }
+    }
+    println(task::spawn(fn() { task::pass(); return 1; })->join());
+}`, "TypeError\nTypeError\nTypeError\n1\n", 0},
 		{"many tasks", `
 main() {
     local ts = [];

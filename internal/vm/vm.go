@@ -665,8 +665,7 @@ func (s *sharedWriter) close() {
 // that is not caught inside the call is returned as a *RuntimeError.
 func (vm *VM) call(fn value.Value, args []value.Value) (value.Value, error) {
 	th := vm.th
-	th.calls++
-	defer func() { th.calls-- }()
+	th.calls++ // (not with defer, which made calls from Go 4-5% slower; see execute)
 	sp0 := vm.th.sp
 	vm.ensure(len(args) + 1)
 	vm.th.stack[vm.th.sp] = fn
@@ -678,16 +677,19 @@ func (vm *VM) call(fn value.Value, args []value.Value) (value.Value, error) {
 	depth := len(vm.th.frames)
 	if err := vm.callValue(len(args)); err != nil {
 		vm.th.sp = sp0
+		th.calls--
 		return value.NilValue, vm.wrap(err)
 	}
 	if len(vm.th.frames) == depth { // a built-in: already done
 		vm.th.sp--
+		th.calls--
 		return vm.th.stack[vm.th.sp], nil
 	}
 	r, err := vm.execute(depth)
 	if err != nil {
 		vm.th.sp = sp0
 	}
+	th.calls--
 	return r, err
 }
 
@@ -1287,8 +1289,10 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 	if th.execs == 0 {
 		th.entryCalls = th.calls
 	}
+	// Each return below counts the execution out again. (Not with defer:
+	// calls from Go into Kukel were 4-5% slower. A panic of the VM's own
+	// leaves the count too high: that thread can then not wait any more.)
 	th.execs++
-	defer func() { th.execs-- }()
 	for {
 		r, err := vm.run(stopDepth)
 		if err == errGenStep {
@@ -1297,10 +1301,12 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 			}
 		}
 		if err == nil {
+			th.execs--
 			return r, nil
 		}
 		if err == ErrPark { // the task waits (task.go), at the instruction that called the Go function
 			if th != vm.root {
+				th.execs--
 				return value.NilValue, ErrPark // to runTask
 			}
 			if err = vm.schedule(); err == nil {
@@ -1310,6 +1316,7 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 		if err == errGenReturn { // YIELD, or GENERATOR in the first frame (genOp)
 			r, vm.genResult = vm.genResult, value.NilValue
 			vm.th.sp = vm.genSP
+			th.execs--
 			return r, nil
 		}
 		re := err.(*RuntimeError)
@@ -1325,6 +1332,7 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 		}
 		var caught bool
 		if re, caught = vm.catch(re, stopDepth); !caught {
+			th.execs--
 			return value.NilValue, re
 		}
 	}
