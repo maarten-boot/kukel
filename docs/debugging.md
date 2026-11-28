@@ -11,7 +11,11 @@ Kukel has two debuggers with the same core:
 
 Both stop at breakpoints and at an exception that nothing catches, step
 through the program, and show and evaluate values. Only the main
-interpreter stops; workers run without the debugger.
+interpreter stops; workers run without the debugger. Tasks (module
+`task`) all run in that interpreter: a breakpoint stops whichever task
+reaches it, and stepping stays in the task it started in; `kukel dap`
+shows them as one thread (the stack of the task that runs), `kukel debug`
+names the task and lists them with `tasks`.
 
 Contents:
 

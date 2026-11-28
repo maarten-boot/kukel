@@ -1515,3 +1515,48 @@ main() {
 		t.Errorf("the output of the program left running: %q, %v", b, err)
 	}
 }
+
+// Tasks (module task) under the debugger: where it stopped says in which
+// task, bt shows that task's calls, tasks lists them all, and next stays in
+// the task it started in (a breakpoint in another task still stops).
+func TestDebugTasks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	os.WriteFile("p.kkl", []byte(`use task;
+busy(n) {
+    local s = 0;
+    for (local i = 0; i < n; i++) s += i;
+    return s;
+}
+worker(name, ch) {
+    for (local i = 0; i < 2; i++) {
+        local x = busy(10);
+        ch->send(name + str(i));
+        task::pass();
+    }
+}
+main() {
+    local ch = task::chan(10);
+    local a = task::spawn(worker, "a", ch), b = task::spawn(worker, "b", ch);
+    for (local i = 0; i < 4; i++) print(ch->recv(), "");
+    println();
+}
+`), 0o644)
+	cmds := "tasks\nbreak busy\ncontinue\nbt\ntasks\nnext\nnext\nnext\nnext\nbt\nnext\nnext\ndelete\ncontinue\n"
+	want := "main at p.kkl:15\n   15      local ch = task::chan(10);\n" +
+		"(kdb) no tasks (the program uses no module task)\n(kdb) breakpoint 1 at p.kkl:3\n" +
+		"(kdb) breakpoint 1, busy at p.kkl:3, task 1 (worker)\n    3      local s = 0;\n" +
+		"(kdb) task 1 (worker):\n*0 busy (p.kkl:3)\n 1 worker (p.kkl:9)\n" +
+		"(kdb)  0 main: waiting, in main (p.kkl:17)\n*1 worker: running, in busy (p.kkl:3)\n 2 worker: not started\n" +
+		"(kdb) busy at p.kkl:4, task 1 (worker)\n    4      for (local i = 0; i < n; i++) s += i;\n" +
+		"(kdb) busy at p.kkl:5, task 1 (worker)\n    5      return s;\n" +
+		"(kdb) worker at p.kkl:10, task 1 (worker)\n   10          ch->send(name + str(i));\n" +
+		"(kdb) worker at p.kkl:11, task 1 (worker)\n   11          task::pass();\n" +
+		"(kdb) task 1 (worker):\n*0 worker (p.kkl:11)\n" +
+		"(kdb) breakpoint 1, busy at p.kkl:3, task 2 (worker)\n    3      local s = 0;\n" +
+		"(kdb) busy at p.kkl:4, task 2 (worker)\n    4      for (local i = 0; i < n; i++) s += i;\n" +
+		"(kdb) all breakpoints deleted\n(kdb) a0 b0 a1 b1 \nthe program ended (exit code 0)\n"
+	var out bytes.Buffer
+	if code := run([]string{"debug", "p.kkl"}, strings.NewReader(cmds), &out, &out); code != 0 || out.String() != want {
+		t.Errorf("exit %d:\n%s\nwant:\n%s", code, out.String(), want)
+	}
+}

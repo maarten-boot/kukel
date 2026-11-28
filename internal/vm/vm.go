@@ -2212,10 +2212,18 @@ type DebugFrame struct {
 
 // Frames gives the calls the program is in, outermost first; the last is
 // the one at the BREAK the debug hook was called for.
+//
+// With tasks (module task), they are the calls of the task that runs
+// (CurrentTaskInfo); TaskList gives the others.
 func (vm *VM) Frames() []DebugFrame {
-	out := make([]DebugFrame, len(vm.th.frames))
-	for i, f := range vm.th.frames {
-		pc := vm.framePC(i)
+	return framesOf(vm.th)
+}
+
+// framesOf gives the calls of thread th, outermost first.
+func framesOf(th *thread) []DebugFrame {
+	out := make([]DebugFrame, len(th.frames))
+	for i, f := range th.frames {
+		pc := framePCOf(th, i)
 		out[i] = DebugFrame{Func: f.fn, Line: f.fn.LineAt(pc), This: f.this, PC: pc}
 	}
 	return out
@@ -2232,9 +2240,13 @@ func (vm *VM) FlushOutput() error {
 }
 
 // framePC is the pc frame i is at.
-func (vm *VM) framePC(i int) int {
-	pc := vm.th.frames[i].ip
-	if i < len(vm.th.frames)-1 && pc > 0 {
+func (vm *VM) framePC(i int) int { return framePCOf(vm.th, i) }
+
+// framePCOf is the pc frame i of thread th is at. (A task that waits is at
+// its call instruction: fail left its ip there, task.go.)
+func framePCOf(th *thread, i int) int {
+	pc := th.frames[i].ip
+	if i < len(th.frames)-1 && pc > 0 {
 		pc-- // a caller's ip is past its call instruction
 	}
 	return pc

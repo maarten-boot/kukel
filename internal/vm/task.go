@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/maarten-boot/kukel/internal/bytecode"
@@ -82,10 +83,11 @@ type sched struct {
 	runq    []*Task
 	head    int // runq[head:] is the queue
 	timers  timerHeap
-	live    int     // tasks that have not ended, main not counted
-	pending int     // fns of Await running on goroutines (await.go)
-	nextID  int     //
-	failed  []*Task // ended by an exception nobody joined (reported by End)
+	live    int                // tasks that have not ended, main not counted
+	pending int                // fns of Await running on goroutines (await.go)
+	alive   map[*Task]struct{} // the tasks that have not ended, main not counted (for TaskList)
+	nextID  int                //
+	failed  []*Task            // ended by an exception nobody joined (reported by End)
 }
 
 type timer struct {
@@ -114,7 +116,7 @@ func (vm *VM) tasks() *sched {
 	if vm.sched == nil {
 		main := &Task{vm: vm, name: "main", th: vm.root, state: taskRunning, started: true}
 		vm.root.task = main
-		vm.sched = &sched{main: main, nextID: 1}
+		vm.sched = &sched{main: main, nextID: 1, alive: map[*Task]struct{}{}}
 		vm.async = make(chan awaited, 16)
 	}
 	return vm.sched
@@ -137,6 +139,7 @@ func (vm *VM) Spawn(fn value.Value, args []value.Value) *Task {
 	t.th.task = t
 	s.nextID++
 	s.live++
+	s.alive[t] = struct{}{}
 	s.push(t)
 	return t
 }
@@ -343,6 +346,7 @@ func (vm *VM) finish(t *Task, result value.Value, err *RuntimeError) {
 	t.state, t.result, t.err = taskDone, result, err
 	t.th, t.fn, t.args = nil, value.NilValue, nil
 	s.live--
+	delete(s.alive, t)
 	for _, w := range t.joiners {
 		vm.Wake(w.t, w.seq, value.NilValue, nil)
 	}
@@ -513,3 +517,77 @@ func (vm *VM) reportFailed(w io.Writer) {
 
 // VM is the interpreter the task belongs to.
 func (t *Task) VM() *VM { return t.vm }
+
+// TaskAlive reports whether task id has not ended (main always has
+// not).
+func (vm *VM) TaskAlive(id int) bool {
+	if vm.sched == nil || id == 0 {
+		return true
+	}
+	for t := range vm.sched.alive {
+		if t.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TaskView is what a debugger shows of a task.
+type TaskView struct {
+	ID      int
+	Name    string
+	State   string       // "running", "ready", "waiting" or "not started"
+	Current bool         // it is the task that runs now
+	Frames  []DebugFrame // its calls, outermost first (none before it starts)
+}
+
+// CurrentTaskInfo gives the number and name of the task that runs, and
+// false while the program has made no task (nor waited as one).
+func (vm *VM) CurrentTaskInfo() (id int, name string, ok bool) {
+	if vm.sched == nil {
+		return 0, "", false
+	}
+	t := vm.CurrentTask()
+	return t.id, t.name, true
+}
+
+// TaskList gives the tasks that have not ended, main first, then by
+// number; nil while the program has made no task.
+func (vm *VM) TaskList() []TaskView {
+	s := vm.sched
+	if s == nil {
+		return nil
+	}
+	cur := vm.CurrentTask()
+	seen := map[*Task]bool{}
+	var ts []*Task
+	add := func(t *Task) {
+		if t != nil && !seen[t] && t.state != taskDone {
+			seen[t] = true
+			ts = append(ts, t)
+		}
+	}
+	add(s.main)
+	add(cur)
+	for _, t := range s.runq[s.head:] {
+		add(t)
+	}
+	for t := range s.alive {
+		add(t)
+	}
+	slices.SortFunc(ts, func(a, b *Task) int { return a.id - b.id })
+	out := make([]TaskView, len(ts))
+	for i, t := range ts {
+		state := map[taskState]string{taskReady: "ready", taskRunning: "running", taskParked: "waiting"}[t.state]
+		switch {
+		case t == cur:
+			state = "running"
+		case t == s.main && t.state == taskRunning:
+			state = "waiting" // for a task it runs (main runs the others while it waits)
+		case !t.started:
+			state = "not started"
+		}
+		out[i] = TaskView{ID: t.id, Name: t.name, State: state, Current: t == cur, Frames: framesOf(t.th)}
+	}
+	return out
+}

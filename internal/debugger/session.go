@@ -71,6 +71,7 @@ type Session struct {
 	nextID int
 	mode   string // "entry", "continue", "step", "next", "finish"
 	depth  int    // the frame depth for next and finish
+	task   int    // the task (module task) that step, next and finish stay in: the one of the stop
 	pause  atomic.Bool
 	caught atomic.Bool      // go on at an exception nothing catches (SetUncaught(false))
 	thrown *value.ObjectObj // the exception it stopped for as uncaught
@@ -105,6 +106,14 @@ func (s *Session) Paused() bool     { return s.pause.Load() }
 // catches is thrown (it does when the session starts); from any goroutine.
 func (s *Session) SetUncaught(stop bool) { s.caught.Store(!stop) }
 
+// inTask reports whether the line is in the task that stepping stays in
+// (the frame depths of next and finish are that task's), or that task has
+// ended: then it stops wherever the program goes on.
+func (s *Session) inTask(m *vm.VM) bool {
+	id, _, ok := m.CurrentTaskInfo()
+	return !ok || id == s.task || !m.TaskAlive(s.task)
+}
+
 // Hook runs at the start of every line (VM.Debug): it stops where the mode,
 // a pause or a breakpoint says.
 func (s *Session) Hook(m *vm.VM) error {
@@ -116,9 +125,9 @@ func (s *Session) Hook(m *vm.VM) error {
 		stop.Reason = "pause"
 	case s.mode == "entry":
 		stop.Reason = "entry"
-	case s.mode == "step",
-		s.mode == "next" && len(frames) <= s.depth,
-		s.mode == "finish" && len(frames) < s.depth:
+	case s.mode == "step" && s.inTask(m),
+		s.mode == "next" && len(frames) <= s.depth && s.inTask(m),
+		s.mode == "finish" && len(frames) < s.depth && s.inTask(m):
 		stop.Reason = "step"
 	}
 	for _, b := range s.at(top) {
@@ -137,6 +146,7 @@ func (s *Session) Hook(m *vm.VM) error {
 		return nil
 	}
 	s.mode = "continue"
+	s.task, _, _ = m.CurrentTaskInfo()
 	return s.front.Stopped(m, stop)
 }
 

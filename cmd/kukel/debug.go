@@ -31,7 +31,8 @@ const debugHelp = `commands:
   print expression                    show a value: x, this->name, v[i] + 1, util::count, C::x (p);
                                       calls, assignments and ++ are not evaluated
   locals                              the variables of the current frame
-  backtrace                           the calls, innermost first (bt)
+  backtrace                           the calls, innermost first (bt); in the task that runs
+  tasks                               the tasks (module task): where each is, the running one marked
   frame n                             look at frame n of bt (for print, locals and list)
   list [line]                         the source around the line (l)
   quit                                end the program, exit code 0 (q)
@@ -187,12 +188,31 @@ func (d *cliFront) commands(m *vm.VM, frames []vm.DebugFrame) error {
 				fmt.Fprintf(d.msg, "%s = %s\n", v.Name, debugger.Show(v.Value))
 			}
 		case "bt", "backtrace":
+			if id, name, ok := m.CurrentTaskInfo(); ok {
+				fmt.Fprintf(d.msg, "task %d (%s):\n", id, name)
+			}
 			for i := len(frames) - 1; i >= 0; i-- {
 				mark := " "
 				if i == d.frame {
 					mark = "*"
 				}
 				fmt.Fprintf(d.msg, "%s%d %s (%s:%d)\n", mark, len(frames)-1-i, frames[i].Func.FuncName, frames[i].Func.File, frames[i].Line)
+			}
+		case "tasks":
+			ts := m.TaskList()
+			if ts == nil {
+				fmt.Fprintln(d.msg, "no tasks (the program uses no module task)")
+			}
+			for _, t := range ts {
+				mark, at := " ", ""
+				if t.Current {
+					mark = "*"
+				}
+				if n := len(t.Frames); n > 0 {
+					f := t.Frames[n-1]
+					at = fmt.Sprintf(", in %s (%s:%d)", f.Func.FuncName, f.Func.File, f.Line)
+				}
+				fmt.Fprintf(d.msg, "%s%d %s: %s%s\n", mark, t.ID, t.Name, t.State, at)
 			}
 		case "frame":
 			n, err := strconv.Atoi(arg)
@@ -221,10 +241,19 @@ func (d *cliFront) commands(m *vm.VM, frames []vm.DebugFrame) error {
 
 // where shows a frame's place and its source line.
 func (d *cliFront) where(f vm.DebugFrame) {
-	fmt.Fprintf(d.msg, "%s at %s:%d\n", f.Func.FuncName, f.Func.File, f.Line)
+	fmt.Fprintf(d.msg, "%s at %s:%d%s\n", f.Func.FuncName, f.Func.File, f.Line, d.inTask())
 	if text, ok := d.sources.Line(f.Func.File, f.Line); ok {
 		fmt.Fprintf(d.msg, "%5d  %s\n", f.Line, text)
 	}
+}
+
+// inTask names the task that runs, after where it stopped, when the
+// program has tasks: ", task 2 (worker)".
+func (d *cliFront) inTask() string {
+	if id, name, ok := d.m.CurrentTaskInfo(); ok {
+		return fmt.Sprintf(", task %d (%s)", id, name)
+	}
+	return ""
 }
 
 func (d *cliFront) list(file string, center, current int) {
