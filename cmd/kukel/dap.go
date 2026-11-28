@@ -46,8 +46,18 @@ type launchArgs struct {
 	NoDebug     bool              `json:"noDebug"`     // run without stopping
 }
 
-// dapThread is the one thread the adapter shows.
-const dapThread = 1
+// The adapter shows each task (module task) as a thread: task n is thread
+// n+1, so main is thread 1, also in a program without tasks. A frameId is
+// task*frameSpan + the frame's index + 1 (frameSpan is more than the
+// frames a task can have).
+const (
+	mainThread = 1
+	frameSpan  = 2 * vm.MaxFrames
+)
+
+// frameAt is a frame of a task: task's frame i (an index into Frames,
+// outermost first).
+type frameAt struct{ task, i int }
 
 type dapServer struct {
 	in     *bufio.Reader
@@ -78,12 +88,14 @@ type dapServer struct {
 	resume  chan func() error // returns the error that ends the program, or nil
 	refs    []dapRef          // variablesReference n is refs[n-1]; for one stop
 	thrown  *vm.RuntimeError
+	current int          // the task it stopped in
+	threads []dap.Thread // the tasks at the last stop, for the threads request
 }
 
 // dapRef is what a variablesReference stands for.
 type dapRef struct {
 	scope string      // "locals", "globals", or "" for a value
-	frame int         // the frame of locals, and where values' names are evaluated
+	frame frameAt     // the frame of locals, and where values' names are evaluated
 	v     value.Value // a vector, map or object
 	name  string      // an expression for v, for evaluateName ("" if none)
 }
@@ -219,8 +231,13 @@ func (s *dapServer) handle(req dap.RequestMessage) bool {
 	case *dap.SourceRequest:
 		s.sourceText(r)
 	case *dap.ThreadsRequest:
-		s.send(&dap.ThreadsResponse{Response: s.response(r.Request),
-			Body: dap.ThreadsResponseBody{Threads: []dap.Thread{{Id: dapThread, Name: "main"}}}})
+		s.mu.Lock()
+		threads := s.threads
+		s.mu.Unlock()
+		if threads == nil {
+			threads = []dap.Thread{{Id: mainThread, Name: "main"}}
+		}
+		s.send(&dap.ThreadsResponse{Response: s.response(r.Request), Body: dap.ThreadsResponseBody{Threads: threads}})
 	case *dap.StackTraceRequest:
 		s.whileStopped(r.Request, func(m *vm.VM) dap.ResponseMessage { return s.stackTrace(m, r) })
 	case *dap.ScopesRequest:
@@ -367,10 +384,19 @@ func (s *dapServer) Stopped(m *vm.VM, st debugger.Stop) error {
 	if s.ending.Load() {
 		return s.endError()
 	}
+	current, _, _ := m.CurrentTaskInfo()
+	var threads []dap.Thread
+	for _, t := range m.TaskList() {
+		name := "main"
+		if t.ID != 0 {
+			name = fmt.Sprintf("task %d (%s)", t.ID, t.Name)
+		}
+		threads = append(threads, dap.Thread{Id: t.ID + 1, Name: name})
+	}
 	s.mu.Lock()
-	s.stopped, s.refs, s.thrown = true, nil, st.Thrown
+	s.stopped, s.refs, s.thrown, s.current, s.threads = true, nil, st.Thrown, current, threads
 	s.mu.Unlock()
-	body := dap.StoppedEventBody{Reason: st.Reason, ThreadId: dapThread, AllThreadsStopped: true, HitBreakpointIds: st.Breaks}
+	body := dap.StoppedEventBody{Reason: st.Reason, ThreadId: current + 1, AllThreadsStopped: true, HitBreakpointIds: st.Breaks}
 	if st.Thrown != nil {
 		body.Text = st.Thrown.Kind
 		body.Description = "Uncaught " + st.Thrown.Kind
@@ -443,11 +469,15 @@ func (s *dapServer) goOn(req dap.Request, how func(depth int), resp dap.Response
 }
 
 func (s *dapServer) stackTrace(m *vm.VM, r *dap.StackTraceRequest) dap.ResponseMessage {
-	frames := m.Frames()
-	var out []dap.StackFrame
+	task := r.Arguments.ThreadId - 1
+	var frames []vm.DebugFrame
+	if !m.InTask(task, func() { frames = m.Frames() }) {
+		return failure(fmt.Errorf("no thread %d (its task has ended)", r.Arguments.ThreadId))
+	}
+	out := []dap.StackFrame{}
 	for i := len(frames) - 1; i >= 0; i-- {
 		f := frames[i]
-		out = append(out, dap.StackFrame{Id: i + 1, Name: f.Func.FuncName, Line: f.Line, Column: 1, Source: source(f.Func.File)})
+		out = append(out, dap.StackFrame{Id: task*frameSpan + i + 1, Name: f.Func.FuncName, Line: f.Line, Column: 1, Source: source(f.Func.File)})
 	}
 	if start := r.Arguments.StartFrame; start > 0 {
 		out = out[min(start, len(out)):]
@@ -494,21 +524,23 @@ func (s *dapServer) sourceText(r *dap.SourceRequest) {
 	s.send(&dap.SourceResponse{Response: s.response(r.Request), Body: dap.SourceResponseBody{Content: string(text), MimeType: "text/x-kukel"}})
 }
 
-// frameIndex gives the index into m.Frames() of a frameId (stackTrace's: one
-// more than the index, so that 0, as when there is none, is the top frame).
-func frameIndex(m *vm.VM, id int) (int, error) {
-	n := len(m.Frames())
-	switch {
-	case id == 0:
-		return n - 1, nil
-	case id < 0 || id > n:
-		return 0, fmt.Errorf("no frame %d", id)
+// frameOf gives the frame of a frameId (stackTrace's: task*frameSpan plus
+// one more than the index, so that 0, as when there is none, is the top
+// frame of the task it stopped in).
+func (s *dapServer) frameOf(m *vm.VM, id int) (frameAt, error) {
+	if id == 0 {
+		return frameAt{s.current, len(m.Frames()) - 1}, nil
 	}
-	return id - 1, nil
+	f := frameAt{(id - 1) / frameSpan, (id - 1) % frameSpan}
+	n := -1
+	if id < 0 || !m.InTask(f.task, func() { n = len(m.Frames()) }) || f.i >= n {
+		return frameAt{}, fmt.Errorf("no frame %d", id)
+	}
+	return f, nil
 }
 
 func (s *dapServer) scopes(m *vm.VM, r *dap.ScopesRequest) dap.ResponseMessage {
-	frame, err := frameIndex(m, r.Arguments.FrameId)
+	frame, err := s.frameOf(m, r.Arguments.FrameId)
 	if err != nil {
 		return failure(err)
 	}
@@ -535,12 +567,14 @@ func (s *dapServer) variables(m *vm.VM, r *dap.VariablesRequest) dap.ResponseMes
 	vars := []dap.Variable{}
 	switch ref.scope {
 	case "locals":
-		if this := m.Frames()[ref.frame].This; this != nil {
-			vars = append(vars, s.variable(ref.frame, "this", "this", value.ObjectValue(this)))
-		}
-		for _, v := range m.Vars(ref.frame) {
-			vars = append(vars, s.variable(ref.frame, v.Name, v.Name, v.Value))
-		}
+		m.InTask(ref.frame.task, func() {
+			if this := m.Frames()[ref.frame.i].This; this != nil {
+				vars = append(vars, s.variable(ref.frame, "this", "this", value.ObjectValue(this)))
+			}
+			for _, v := range m.Vars(ref.frame.i) {
+				vars = append(vars, s.variable(ref.frame, v.Name, v.Name, v.Value))
+			}
+		})
 	case "globals":
 		for _, name := range m.Globals() {
 			v, _ := m.Global(name)
@@ -598,13 +632,13 @@ func (s *dapServer) children(ref dapRef, filter string, start, count int) []dap.
 
 // variable shows a value: vectors, maps and objects with something in them
 // can be expanded. expr is an expression for it ("" if none).
-func (s *dapServer) variable(frame int, name, expr string, v value.Value) dap.Variable {
+func (s *dapServer) variable(frame frameAt, name, expr string, v value.Value) dap.Variable {
 	ref, named, indexed := s.expandable(frame, expr, v)
 	return dap.Variable{Name: name, Value: debugger.Show(v), Type: typeName(v), EvaluateName: expr,
 		VariablesReference: ref, NamedVariables: named, IndexedVariables: indexed}
 }
 
-func (s *dapServer) expandable(frame int, expr string, v value.Value) (ref, named, indexed int) {
+func (s *dapServer) expandable(frame frameAt, expr string, v value.Value) (ref, named, indexed int) {
 	switch v.Kind() {
 	case value.Vector:
 		if n := len(v.AsVector().Elems); n > 0 {
@@ -636,12 +670,13 @@ func (s *dapServer) evaluate(m *vm.VM, r *dap.EvaluateRequest) dap.ResponseMessa
 	if c := r.Arguments.Context; c == "hover" || c == "watch" {
 		fail = quietFailure // the editor shows these where they were asked for
 	}
-	frame, err := frameIndex(m, r.Arguments.FrameId)
+	frame, err := s.frameOf(m, r.Arguments.FrameId)
 	if err != nil {
 		return fail(err)
 	}
 	expr := r.Arguments.Expression
-	v, err := debugger.Eval(m, frame, expr)
+	var v value.Value
+	m.InTask(frame.task, func() { v, err = debugger.Eval(m, frame.i, expr) })
 	if err != nil {
 		return fail(err)
 	}
@@ -661,13 +696,19 @@ func (s *dapServer) setVariable(m *vm.VM, r *dap.SetVariableRequest) dap.Respons
 		return failure(errors.New("that variable is no longer there"))
 	}
 	ref := s.refs[n-1]
-	v, err := debugger.Eval(m, ref.frame, r.Arguments.Value)
+	var v value.Value
+	var err error
+	if !m.InTask(ref.frame.task, func() { v, err = debugger.Eval(m, ref.frame.i, r.Arguments.Value) }) {
+		return failure(errors.New("that variable is no longer there (its task has ended)"))
+	}
 	if err != nil {
 		return failure(err)
 	}
 	switch ref.scope {
 	case "locals":
-		if name == "this" || !debugger.Assign(m, ref.frame, name, v) {
+		assigned := false
+		m.InTask(ref.frame.task, func() { assigned = name != "this" && debugger.Assign(m, ref.frame.i, name, v) })
+		if !assigned {
 			err = fmt.Errorf("%s cannot be changed", name)
 		}
 	case "globals":

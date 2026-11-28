@@ -664,3 +664,85 @@ func TestDapStandardModuleSource(t *testing.T) {
 	c.event("exited")
 	c.event("terminated")
 }
+
+// Tasks (module task) as threads: the stop names the task's thread, the
+// threads are the tasks, and the stack, variables and evaluate of a task
+// that waits can be looked at, and its variables changed.
+func TestDapTasks(t *testing.T) {
+	t.Chdir(t.TempDir())
+	os.WriteFile("p.kkl", []byte(`use task;
+worker(name, ch) {
+    local count = 0;
+    for (local v in ch) {
+        count += v;
+    }
+    return name + " " + str(count);
+}
+main() {
+    local ch = task::chan();
+    local w = task::spawn(worker, "w", ch);
+    ch->send(1);
+    ch->send(2);
+    ch->close();
+    println(w->join());
+}
+`), 0o644)
+	c := startDap(t)
+	c.ok("initialize", map[string]any{"adapterID": "kukel"})
+	c.ok("launch", map[string]any{"program": "p.kkl"})
+	c.event("initialized")
+	c.ok("setBreakpoints", map[string]any{"source": map[string]any{"path": "p.kkl"}, "breakpoints": []map[string]any{{"line": 5}, {"line": 14}}})
+	c.ok("configurationDone", nil)
+
+	// In the worker (task 1, thread 2), at its first value.
+	stop := c.event("stopped").(*dap.StoppedEvent)
+	if stop.Body.ThreadId != 2 {
+		t.Errorf("stop 1: %+v", stop.Body)
+	}
+	th := c.ok("threads", nil).(*dap.ThreadsResponse)
+	if ts := th.Body.Threads; len(ts) != 2 || ts[0].Id != 1 || ts[0].Name != "main" || ts[1].Id != 2 || ts[1].Name != "task 1 (worker)" {
+		t.Errorf("threads: %+v", ts)
+	}
+	// main waits in its send: its stack, and its locals.
+	st := c.ok("stackTrace", map[string]any{"threadId": 1}).(*dap.StackTraceResponse)
+	if f := st.Body.StackFrames; len(f) != 1 || f[0].Name != "main" || f[0].Line != 12 {
+		t.Fatalf("main's stack: %+v", f)
+	}
+	sc := c.ok("scopes", map[string]any{"frameId": st.Body.StackFrames[0].Id}).(*dap.ScopesResponse)
+	if locals := c.vars(sc.Body.Scopes[0].VariablesReference); locals["w"].Type != "task::Task" || locals["ch"].Type != "task::Chan" {
+		t.Errorf("main's locals: %+v", locals)
+	}
+	// The worker's: its stack, evaluate in it, and a change that holds.
+	st = c.ok("stackTrace", map[string]any{"threadId": 2}).(*dap.StackTraceResponse)
+	if f := st.Body.StackFrames; len(f) != 1 || f[0].Name != "worker" || f[0].Line != 5 {
+		t.Fatalf("the worker's stack: %+v", f)
+	}
+	if ev := c.ok("evaluate", map[string]any{"expression": "v + 10", "frameId": st.Body.StackFrames[0].Id}).(*dap.EvaluateResponse); ev.Body.Result != "11" {
+		t.Errorf("evaluate in the worker: %+v", ev.Body)
+	}
+	if ev := c.ok("evaluate", map[string]any{"expression": "v", "frameId": 0}).(*dap.EvaluateResponse); ev.Body.Result != "1" {
+		t.Errorf("evaluate in the stopped task: %+v", ev.Body)
+	}
+	sc = c.ok("scopes", map[string]any{"frameId": st.Body.StackFrames[0].Id}).(*dap.ScopesResponse)
+	c.ok("setVariable", map[string]any{"variablesReference": sc.Body.Scopes[0].VariablesReference, "name": "count", "value": "100"})
+	c.ok("continue", map[string]any{"threadId": 2})
+
+	// main sends 2 to the worker that waits, and goes on to its close (line
+	// 14) before the worker runs; then the worker at its second value.
+	if stop = c.event("stopped").(*dap.StoppedEvent); stop.Body.ThreadId != 1 {
+		t.Errorf("stop 2: %+v", stop.Body)
+	}
+	c.ok("continue", map[string]any{"threadId": 1})
+	if stop = c.event("stopped").(*dap.StoppedEvent); stop.Body.ThreadId != 2 {
+		t.Errorf("stop 3: %+v", stop.Body)
+	}
+	c.ok("continue", map[string]any{"threadId": 2})
+	c.event("exited")
+	c.event("terminated")
+	if code := c.stop(); code != 0 {
+		t.Errorf("exit code %d", code)
+	}
+	if got := c.output.String(); got != "stdout: w 103\n" {
+		t.Errorf("output: %q (count was set to 100 at the first value)", got)
+	}
+}

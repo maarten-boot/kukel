@@ -465,8 +465,10 @@ run the saved instruction at once, so only the main interpreter stops. A
 
 Tasks (section 4.15): `Frames` gives the calls of the task that runs;
 `CurrentTaskInfo`, `TaskList` (each task's state and calls, from its
-thread) and `TaskAlive` are for the debugger, whose `step`, `next` and
-`finish` stay in the task of the stop.
+thread), `TaskAlive` and `InTask` (run a function with another task's
+thread as the VM's, so that `Frames`, `Vars`, `SetVar` and expressions look
+at it, while the program is stopped) are for the debugger, whose `step`,
+`next` and `finish` stay in the task of the stop.
 
 ### 4.13 Profiling
 

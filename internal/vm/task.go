@@ -591,3 +591,35 @@ func (vm *VM) TaskList() []TaskView {
 	}
 	return out
 }
+
+// InTask runs f with task id's thread as the VM's, so that Frames, Vars,
+// SetVar and the debugger's expressions look at that task; for a debugger,
+// while the program is stopped (in Debug or DebugUncaught). It reports
+// false, without calling f, when there is no such task that has not ended.
+func (vm *VM) InTask(id int, f func()) bool {
+	var th *thread
+	switch {
+	case vm.sched == nil && id == 0:
+		th = vm.th
+	case vm.sched == nil:
+		return false
+	case vm.CurrentTask().id == id:
+		th = vm.th
+	case id == 0:
+		th = vm.sched.main.th
+	default:
+		for t := range vm.sched.alive {
+			if t.id == id {
+				th = t.th
+			}
+		}
+	}
+	if th == nil {
+		return false
+	}
+	prev := vm.th
+	vm.th = th
+	defer func() { vm.th = prev }()
+	f()
+	return true
+}

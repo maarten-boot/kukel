@@ -13,9 +13,13 @@ Both stop at breakpoints and at an exception that nothing catches, step
 through the program, and show and evaluate values. Only the main
 interpreter stops; workers run without the debugger. Tasks (module
 `task`) all run in that interpreter: a breakpoint stops whichever task
-reaches it, and stepping stays in the task it started in; `kukel dap`
-shows them as one thread (the stack of the task that runs), `kukel debug`
-names the task and lists them with `tasks`.
+reaches it, and stepping stays in the task it started in. `kukel dap`
+shows each task as a thread (`main` is thread 1, task *n* thread *n*+1,
+named `task 1 (worker)`): the editor's call stack lists them all, and the
+stack, variables and expressions of a task that waits can be looked at
+and changed, as those of the task that stopped. Stepping goes on in the
+task that stopped, whichever thread the editor names. `kukel debug` names
+the task where it stops and lists them with `tasks`.
 
 Contents:
 
