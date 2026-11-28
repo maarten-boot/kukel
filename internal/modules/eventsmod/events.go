@@ -149,12 +149,31 @@ func (l *Loop) next() func() error {
 
 // run dispatches events until stop() or until nothing is left: no active
 // timer, nothing posted and no hold.
+//
+// While it waits, the other tasks run (native.Await): run returns the
+// task's wait, and is called again when the wait is over; it then goes on
+// as it was, still running, and a stop() that came meanwhile holds.
 func (l *Loop) run(a native.Args) error {
-	if l.running {
+	resumed := false
+	if _, err, ok := native.Resumed(l.env); ok {
+		if err != nil { // the task was cancelled while the loop waited
+			l.running = false
+			return err
+		}
+		resumed = true
+	}
+	if l.running && !resumed {
 		return a.Errorf(value.ValueError, "the event loop is already running (a handler cannot call events::run)")
 	}
-	l.running, l.stopped = true, false
-	defer func() { l.running = false }()
+	if !resumed {
+		l.running, l.stopped = true, false
+	}
+	parked := false
+	defer func() {
+		if !parked {
+			l.running = false
+		}
+	}()
 	for !l.stopped {
 		// Polls that are due, also when the loop is busy.
 		now := time.Now()
@@ -206,31 +225,39 @@ func (l *Loop) run(a native.Args) error {
 		if l.active == 0 && holds == 0 {
 			return nil
 		}
-		// Wait for the next timer, poll, posted event or released hold.
-		var wait *time.Timer
-		var due <-chan time.Time
+		// Wait for the next timer, poll, posted event or released hold;
+		// other tasks run meanwhile.
+		var deadline time.Time
 		if len(l.timers) > 0 || !nextPoll.IsZero() {
-			deadline := nextPoll
+			deadline = nextPoll
 			if len(l.timers) > 0 && (deadline.IsZero() || l.timers[0].deadline.Before(deadline)) {
 				deadline = l.timers[0].deadline
 			}
-			wait = time.NewTimer(time.Until(deadline))
-			due = wait.C
 		}
-		waiting := native.Wait(l.env)
-		select {
-		case <-l.wake:
-		case <-due:
-		case <-l.env.Done(): // the program was cancelled
-			waiting.Done()
-			if wait != nil {
-				wait.Stop()
+		wake, done := l.wake, l.env.Done()
+		_, err = native.Await(l.env, nil, func() (value.Value, error) {
+			var due <-chan time.Time
+			if !deadline.IsZero() {
+				t := time.NewTimer(time.Until(deadline))
+				defer t.Stop()
+				due = t.C
 			}
-			return l.env.Err()
+			select {
+			case <-wake:
+			case <-due:
+			case <-done: // the program was cancelled
+			}
+			return value.NilValue, nil
+		}, nil)
+		if err == native.ErrPark {
+			parked = true // still running: the call comes again
+			return err
 		}
-		waiting.Done()
-		if wait != nil {
-			wait.Stop()
+		if err != nil {
+			return err
+		}
+		if err := l.env.Err(); err != nil {
+			return err
 		}
 	}
 	return nil

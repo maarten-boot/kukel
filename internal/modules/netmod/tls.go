@@ -181,17 +181,26 @@ func starttls(a native.Args, env value.Env, c *conn) (value.Value, error) {
 	if c.ended {
 		return value.NilValue, a.Errorf(NetError, "the other side ended the connection")
 	}
-	tc := tls.Client(c.c, cfg)
-	ctx, stop := contextOf(env)
-	defer stop()
-	if c.timeout >= 0 {
-		var cancel func()
-		ctx, cancel = context.WithTimeout(ctx, c.timeout)
-		defer cancel()
+	if c.writing.Held() {
+		return value.NilValue, a.Errorf(value.ValueError, "a task is writing to the connection")
 	}
-	w := native.Wait(env)
-	err = tc.HandshakeContext(ctx)
-	w.Done()
+	nc, done, timeout := c.c, env.Done(), c.timeout
+	r, err := native.Await(env, &c.reading, func() (value.Value, error) { // other tasks run meanwhile
+		tc := tls.Client(nc, cfg)
+		ctx, stop := contextFrom(done)
+		defer stop()
+		if timeout >= 0 {
+			var cancel func()
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		return value.MakeInternal(&handshake{tc, tc.HandshakeContext(ctx)}), nil
+	}, func(value.Value) { c.shut() }) // the task was cancelled in the handshake: nothing usable is left
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
+	}
+	h := r.Obj().(*handshake)
+	tc, err := h.tc, h.err
 	if err != nil {
 		c.shut() // a failed handshake leaves nothing usable
 		switch {
@@ -204,6 +213,12 @@ func starttls(a native.Args, env value.Env, c *conn) (value.Value, error) {
 	}
 	c.c, c.servername = tc, servername
 	return c.self, nil
+}
+
+// handshake is the end of a TLS handshake on a goroutine.
+type handshake struct {
+	tc  *tls.Conn
+	err error
 }
 
 // c->tls(): nil for a plain connection; else a map of what was agreed.

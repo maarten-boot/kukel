@@ -104,6 +104,14 @@ type file struct {
 	locked        string      // "", "shared" or "exclusive"
 	open          *openFiles  // the interpreter's open files
 	self          value.Value // the fs::File object
+
+	// A task that reads a file that waits (a pipe, a terminal) reads on a
+	// goroutine while other tasks run (native.Await): reading marks it,
+	// and what it read for a task that was cancelled meanwhile is kept
+	// for the next read.
+	reading native.Busy
+	kept    string
+	hasKept bool
 }
 
 // modes are the modes of fs::open, with the flags of each.
@@ -397,6 +405,9 @@ func method(name string, min, max int, fn func(a native.Args, env value.Env, f *
 		if f.closed && !anyTime {
 			return value.NilValue, a.Errorf(value.ValueError, "%s is closed", f.name)
 		}
+		if f.reading.Held() && !anyTime && name != "readline" && name != "read" && name != "iter" {
+			return value.NilValue, a.Errorf(value.ValueError, "%s: a task is reading it", f.name)
+		}
 		return fn(a, env, f)
 	}
 }
@@ -458,10 +469,22 @@ func readline(a native.Args, env value.Env, f *file) (value.Value, error) {
 		if line, err, wait = native.StdinLine(env); wait != nil {
 			return value.NilValue, wait // the task waits, or was cancelled
 		}
-	case f.waits:
-		w := native.Wait(env)
-		line, err = r.ReadString('\n')
-		w.Done()
+	case f.hasKept: // read for a task that was cancelled
+		line, f.kept, f.hasKept = f.kept, "", false
+	case f.waits: // a pipe or terminal: other tasks run while it waits
+		v, wait := native.Await(env, &f.reading, func() (value.Value, error) {
+			line, err := r.ReadString('\n')
+			return value.MakeInternal(&got{line, err}), nil
+		}, func(v value.Value) {
+			if g := v.Obj().(*got); g.text != "" {
+				f.kept, f.hasKept = g.text, true
+			}
+		})
+		if wait != nil {
+			return value.NilValue, wait // the task waits, or was cancelled
+		}
+		g := v.Obj().(*got)
+		line, err = g.text, g.err
 	default:
 		line, err = r.ReadString('\n')
 	}
@@ -474,6 +497,12 @@ func readline(a native.Args, env value.Env, f *file) (value.Value, error) {
 	line = strings.TrimSuffix(line, "\n") // as the built-in readline
 	line = strings.TrimSuffix(line, "\r")
 	return value.MakeString(line), nil
+}
+
+// got is what a read on a goroutine got (native.Await).
+type got struct {
+	text string
+	err  error
 }
 
 // f->iter(): a generator of the lines from where the file is, as readline
@@ -523,10 +552,41 @@ func read(a native.Args, env value.Env, f *file) (value.Value, error) {
 			src = io.LimitReader(r, a.V[0].AsInt()-int64(len(pending)))
 		}
 	}
-	if f.waits {
-		defer native.Wait(env).Done()
+	if f.hasKept && f.std != stdin { // read for a task that was cancelled
+		pending, f.kept, f.hasKept = f.kept, "", false
+		if a.Has(0) && int64(len(pending)) >= a.V[0].AsInt() {
+			n := a.V[0].AsInt()
+			pending, f.kept, f.hasKept = pending[:n], pending[n:], len(pending) > int(n)
+			return value.MakeString(pending), nil
+		}
+		if a.Has(0) {
+			src = io.LimitReader(r, a.V[0].AsInt()-int64(len(pending)))
+		}
 	}
-	data, err := io.ReadAll(src)
+	var data []byte
+	if f.waits && f.std != stdin { // a pipe or terminal: other tasks run while it waits
+		v, wait := native.Await(env, &f.reading, func() (value.Value, error) {
+			data, err := io.ReadAll(src)
+			return value.MakeInternal(&got{string(data), err}), nil
+		}, func(v value.Value) {
+			if g := v.Obj().(*got); g.text != "" {
+				f.kept, f.hasKept = g.text, true
+			}
+		})
+		if wait != nil {
+			return value.NilValue, wait // the task waits, or was cancelled
+		}
+		g := v.Obj().(*got)
+		data, err = []byte(g.text), g.err
+	} else {
+		if f.waits {
+			w := native.Wait(env)
+			data, err = io.ReadAll(src)
+			w.Done()
+		} else {
+			data, err = io.ReadAll(src)
+		}
+	}
 	data = append([]byte(pending), data...)
 	if err != nil {
 		return value.NilValue, ioError(a, err)

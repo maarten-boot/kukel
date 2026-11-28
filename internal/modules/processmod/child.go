@@ -137,10 +137,15 @@ func waitChild(a native.Args, env value.Env, c *child) (value.Value, error) {
 			return value.NilValue, a.Errorf(value.IOError, "%s", native.IOMessage(err))
 		}
 	}
-	defer native.Wait(env).Done()
-	finished, err := c.j.wait(env, timeout)
-	if err != nil || !finished {
-		return value.NilValue, err
+	j, done := c.j, env.Done()
+	v, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+		return value.MakeBool(j.waitFor(done, timeout)), nil
+	}, nil)
+	if err == nil {
+		err = env.Err()
+	}
+	if err != nil || !v.Truthy() {
+		return value.NilValue, err // the task waits or was cancelled, or the time is up
 	}
 	c.result = c.j.result()
 	delete(children(env).set, c)

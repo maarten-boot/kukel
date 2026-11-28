@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -229,7 +231,7 @@ func runWith(t *testing.T, src string, stdin io.Reader, uses ...string) (string,
 	for _, u := range uses {
 		head += "use " + u + ";\n"
 	}
-	p, err := kukel.CompileSource("t.kkl", head+src, kukel.CompileOptions{})
+	p, err := kukel.CompileSource("t.kkl", head+src, kukel.CompileOptions{StandardModules: kukel.StandardModules()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,5 +319,124 @@ main() {
 }`, pr)
 	if err != nil || out != "CancelledError\nkept next nil\n" {
 		t.Errorf("%v, %q", err, out)
+	}
+}
+
+// A server written with tasks: one accepts, one per connection, and the
+// clients run at the same time in the same interpreter.
+func TestTaskServer(t *testing.T) {
+	out, err := runWith(t, `
+serve(c) {
+    for (local line = c->readline(); line != nil; line = c->readline()) c->println(upper(line));
+    c->close();
+}
+
+client(addr, name, n) {
+    local c = net::connect(addr);
+    local got = [];
+    for (local i = 0; i < n; i++) {
+        c->println(name + str(i));
+        push(got, c->readline());
+        task::pass();
+    }
+    c->close();
+    return join(got, ",");
+}
+
+main() {
+    local ln = net::listen("tcp://127.0.0.1:0");
+    local acceptor = task::spawn(fn() {
+        for (local i = 0; i < 3; i++) task::spawn(serve, ln->accept());
+    });
+    local cs = [];
+    for (local name in ["a", "b", "c"]) push(cs, task::spawn(client, ln->endpoint(), name, 3));
+    for (local c in cs) println(c->join());
+    acceptor->join();
+    println(ln->accept(0.05));
+    ln->close();
+}`, nil, "net")
+	if err != nil || out != "A0,A1,A2\nB0,B1,B2\nC0,C1,C2\nnil\n" {
+		t.Errorf("%v, %q", err, out)
+	}
+}
+
+// Part 2 of step 4: the event loop, programs, pipes, zmq and UDP wait as
+// tasks do.
+func TestMoreWaitsLetOthersRun(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	tests := []struct {
+		name, src, want string
+		uses            []string
+	}{
+		{"event loop", `
+main() {
+    local ticks = 0, stop = false;
+    local ticker = task::spawn(fn() { while (!stop) { ticks++; task::sleep(0.005); } });
+    local loop = task::spawn(fn() {
+        events::after(0.08, fn() { println("timer"); });
+        events::run();
+        stop = true;
+    });
+    loop->join(); ticker->join();
+    println(ticks > 3);
+}`, "timer\ntrue\n", []string{"time", "events"}},
+		{"programs at the same time", `
+main() {
+    local t0 = time::now();
+    local ps = [];
+    for (local i = 0; i < 3; i++) push(ps, task::spawn(fn() { return proc::run(["sh", "-c", "sleep 0.2"])["code"]; }));
+    for (local p in ps) print(p->join(), "");
+    println();
+    println(time::now()->sub(t0) < 0.5);
+}`, "0 0 0 \ntrue\n", []string{"time", "proc"}},
+		{"a pipe", `
+main() {
+    local p = proc::start(["sh", "-c", "sleep 0.05; echo one; sleep 0.05; echo two"], {"out": "pipe"});
+    local ticks = 0, done = false;
+    local ticker = task::spawn(fn() { while (!done) { ticks++; task::sleep(0.005); } });
+    local reader = task::spawn(fn() { local got = []; for (local l in p->stdout()) push(got, l); p->wait(); done = true; return got; });
+    println(reader->join());
+    ticker->join();
+    println(ticks > 3);
+}`, "[\"one\", \"two\"]\ntrue\n", []string{"time", "proc"}},
+		{"zmq", `
+main() {
+    local pull = new zmq::Socket("PULL");
+    pull->bind("tcp://127.0.0.1:0");
+    local r = task::spawn(fn() { return pull->receive(5); });
+    local s = task::spawn(fn() {
+        local push = new zmq::Socket("PUSH");
+        push->connect(pull->endpoint());
+        task::sleep(0.05);
+        push->send("over zmq");
+        push->close();
+    });
+    println(r->join());
+    s->join();
+    pull->close();
+}`, "over zmq\n", []string{"zmq"}},
+		{"udp", `
+main() {
+    local u = net::udp("udp://127.0.0.1:0");
+    local r = task::spawn(fn() { return u->receive(5)[0]; });
+    task::spawn(fn() { local c = net::udp("udp://127.0.0.1:0"); c->sendto("datagram", u->endpoint()); c->close(); });
+    println(r->join());
+    u->close();
+}`, "datagram\n", []string{"net"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, u := range tt.uses {
+				if u != "proc" && !slices.Contains(kukel.StandardModules(), u) {
+					t.Skipf("no module %s in this kukel", u)
+				}
+			}
+			out, err := runWith(t, tt.src, nil, tt.uses...)
+			if err != nil || out != tt.want {
+				t.Errorf("%v:\n%q\nwant\n%q", err, out, tt.want)
+			}
+		})
 	}
 }

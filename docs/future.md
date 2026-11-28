@@ -2734,6 +2734,25 @@ and writing connections, `accept`, UDP, TLS handshakes, files that wait
 `events::run` (16.4: becomes part of the scheduler), and the profile's
 `-cpu` (a wait on a goroutine is not reported as waiting).
 
+*As built, step 4, part 2* (2026-11-28, branch `async-waits-2`): `net`
+(a connection's reads into a buffer of the goroutine's own, appended on
+the interpreter's goroutine; writes; `accept`; `starttls`; UDP
+`receive`), files that wait (`readline`, `read`), `proc`/`process`
+(`run`, `pipe`, `Child::wait`), `zmq` (`connect`, `send`, `receive`, the
+linger of `close`), and `events::run`. A function that must not redo what
+it did before its wait (start a program, send a message) asks
+`native.Resumed` first. What a cancelled task waited for is kept: data and
+lines for the next read, a connection for the next `accept`, a packet or
+message for the next `receive`. `events::run` is not part of the
+scheduler as 16.4 had it: its wait is an `Await`, and when it is called
+again it goes on as it was (a `stop()` that came meanwhile holds); its
+handlers, called from Go, cannot wait. Left as they are, holding up all
+tasks: `zmq::poll` (it refuses a socket a task waits on), `term`'s keys
+(a key can be several bytes, read in steps), `tk`'s dialogs (the
+process's main thread), a file's `lock` and opening a FIFO, `p9`, and
+`kukel profile -cpu` still counts a task's wait on a goroutine as running
+time.
+
 ### 16.1 Background
 
 Compared with Dis (Inferno): Dis is a memory-to-memory machine with typed

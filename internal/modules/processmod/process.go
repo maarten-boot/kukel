@@ -176,18 +176,29 @@ func pipe(env value.Env, args []value.Value) (value.Value, error) {
 
 // runJob runs a job to its end and gives its result.
 func runJob(env value.Env, argvs [][]string, o options) (value.Value, error) {
+	if v, err, ok := native.Resumed(env); ok { // the call again after the wait: the job has run
+		if err == nil {
+			err = env.Err()
+		}
+		return v, err
+	}
 	j, failed := newJob(env, argvs, o)
 	if failed.Kind() != value.Nil {
 		return failed, nil
 	}
-	defer native.Wait(env).Done()
+	native.Flush(env)
 	if failed := j.start(); failed.Kind() != value.Nil {
 		return failed, nil
 	}
-	if _, err := j.wait(env, nil); err != nil {
-		return value.NilValue, err
+	done := env.Done()
+	v, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+		j.waitFor(done, nil)
+		return j.result(), nil
+	}, nil) // (a task cancelled meanwhile: the job runs to its end, its result is dropped)
+	if err == nil {
+		err = env.Err()
 	}
-	return j.result(), nil
+	return v, err
 }
 
 // argvOf checks a command: a vector of strings, not empty, without NUL.

@@ -49,6 +49,8 @@ type socket struct {
 	handler   *handler    // set by onmessage
 	requested bool        // a REQ socket sent a request: it may receive
 	lastSend  time.Time   // for the linger of close
+
+	receiving native.Busy // a task's receive waits on a goroutine (native.Await)
 }
 
 // handler is what onmessage set up: the function, and the hold on the
@@ -241,17 +243,28 @@ func connect(a native.Args, env value.Env, s *socket) (value.Value, error) {
 	if err != nil {
 		return value.NilValue, err
 	}
-	defer native.Wait(env).Done() // it may retry for a while
-	done := make(chan error, 1)
-	sock := s.s
-	go func() { done <- sock.Dial(ep) }()
-	select {
-	case err = <-done:
-	case <-env.Done():
+	v, err, again := native.Resumed(env) // the call again after the wait: dialled already
+	if !again {
+		dialed := make(chan error, 1)
+		sock, done := s.s, env.Done()
+		go func() { dialed <- sock.Dial(ep) }()
+		v, err = native.Await(env, nil, func() (value.Value, error) { // it may retry for a while; other tasks run meanwhile
+			select {
+			case err := <-dialed:
+				return value.MakeInternal(&dialResult{err: err}), nil
+			case <-done:
+				return value.NilValue, nil
+			}
+		}, nil)
+	}
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
+	}
+	if v.IsNil() || env.Err() != nil { // the program was cancelled
 		s.shut() // stops the retries
 		return value.NilValue, env.Err()
 	}
-	if err != nil {
+	if err = v.Obj().(*dialResult).err; err != nil {
 		return value.NilValue, a.Errorf(NetError, "%s: %s", ep, native.NetMessage(err))
 	}
 	s.endpoint = ep
@@ -294,35 +307,66 @@ func send(a native.Args, env value.Env, s *socket) (value.Value, error) {
 			return value.NilValue, err
 		}
 	}
-	done := make(chan error, 1)
-	sock := s.s
-	go func() {
-		if len(msg.Frames) > 1 {
-			done <- sock.SendMulti(msg)
-		} else {
-			done <- sock.Send(msg)
-		}
-	}()
 	var err error
-	select {
-	case err = <-done: // it left at once
-	default:
-		defer native.Wait(env).Done()
-		var expired <-chan time.Time
-		if timeout >= 0 {
-			t := time.NewTimer(timeout)
-			defer t.Stop()
-			expired = t.C
+	if r, werr, again := native.Resumed(env); again { // the call again after the wait: sent (or not) already
+		if werr != nil {
+			return value.NilValue, werr // cancelled (the message may still leave)
 		}
-		select {
-		case err = <-done:
-		case <-expired:
+		sr := r.Obj().(*dialResult)
+		if sr.expired {
 			s.shut()
 			return value.NilValue, a.Errorf(NetError, "no peer took the message within %s seconds: it was not sent, and the socket is closed",
 				strconv.FormatFloat(timeout.Seconds(), 'g', -1, 64))
-		case <-env.Done(): // the program was cancelled
+		}
+		if env.Err() != nil { // the program was cancelled
 			s.shut()
 			return value.NilValue, env.Err()
+		}
+		err = sr.err
+	} else {
+		sent := make(chan error, 1)
+		sock := s.s
+		go func() {
+			if len(msg.Frames) > 1 {
+				sent <- sock.SendMulti(msg)
+			} else {
+				sent <- sock.Send(msg)
+			}
+		}()
+		select {
+		case err = <-sent: // it left at once
+		default:
+			done := env.Done()
+			r, werr := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+				var expired <-chan time.Time
+				if timeout >= 0 {
+					t := time.NewTimer(timeout)
+					defer t.Stop()
+					expired = t.C
+				}
+				select {
+				case err := <-sent:
+					return value.MakeInternal(&dialResult{err: err}), nil
+				case <-expired:
+					return value.MakeInternal(&dialResult{expired: true}), nil
+				case <-done: // the program was cancelled
+					return value.MakeInternal(&dialResult{}), nil
+				}
+			}, nil)
+			if werr != nil {
+				return value.NilValue, werr // the task waits, or was cancelled
+			}
+			sr := r.Obj().(*dialResult)
+			switch {
+			case sr.expired:
+				s.shut()
+				return value.NilValue, a.Errorf(NetError, "no peer took the message within %s seconds: it was not sent, and the socket is closed",
+					strconv.FormatFloat(timeout.Seconds(), 'g', -1, 64))
+			case env.Err() != nil:
+				s.shut()
+				return value.NilValue, env.Err()
+			}
+			err = sr.err
 		}
 	}
 	if err != nil {
@@ -379,15 +423,25 @@ func receive(a native.Args, env value.Env, s *socket) (value.Value, error) {
 	if s.callbacks {
 		return value.NilValue, a.Errorf(value.ValueError, "messages go to the onmessage handler, receive() cannot take them")
 	}
-	var expired <-chan time.Time
+	d := time.Duration(-1)
 	if a.Has(0) {
-		d, err := a.Seconds(0, "a usable timeout")
-		if err != nil {
+		var err error
+		if d, err = a.Seconds(0, "a usable timeout"); err != nil {
 			return value.NilValue, err
 		}
-		t := time.NewTimer(d)
-		defer t.Stop()
-		expired = t.C
+	}
+	if v, err, again := native.Resumed(env); again { // the call again after the wait
+		if err != nil {
+			return value.NilValue, err // cancelled
+		}
+		if err := env.Err(); err != nil {
+			return value.NilValue, err
+		}
+		if v.IsNil() {
+			return value.NilValue, nil // the time is up
+		}
+		s.pending = nil
+		return received(a, *v.Obj().(*result))
 	}
 	if r := s.got; r != nil { // poll already took it
 		s.got = nil
@@ -399,16 +453,41 @@ func receive(a native.Args, env value.Env, s *socket) (value.Value, error) {
 		return received(a, r)
 	default:
 	}
-	defer native.Wait(env).Done()
-	select {
-	case r := <-s.startRecv():
-		s.pending = nil
-		return received(a, r)
-	case <-expired:
+	ch, done := s.startRecv(), env.Done()
+	v, err := native.Await(env, &s.receiving, func() (value.Value, error) { // other tasks run meanwhile
+		var expired <-chan time.Time
+		if d >= 0 {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			expired = t.C
+		}
+		select {
+		case r := <-ch:
+			return value.MakeInternal(&r), nil
+		case <-expired:
+		case <-done: // the program was cancelled
+		}
 		return value.NilValue, nil
-	case <-env.Done(): // the program was cancelled
-		return value.NilValue, env.Err()
+	}, func(v value.Value) { // the task was cancelled: the message is for the next receive
+		s.got, s.pending = v.Obj().(*result), nil
+	})
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
 	}
+	if err := env.Err(); err != nil {
+		return value.NilValue, err
+	}
+	if v.IsNil() {
+		return value.NilValue, nil // the time is up
+	}
+	s.pending = nil
+	return received(a, *v.Obj().(*result))
+}
+
+// dialResult is the end of a Dial or Send that a task waited for.
+type dialResult struct {
+	err     error
+	expired bool
 }
 
 // received gives the message of a finished Recv, or its error.
@@ -519,9 +598,12 @@ func subscription(option string) func(a native.Args, env value.Env, s *socket) (
 func closeSocket(a native.Args, env value.Env, s *socket) (value.Value, error) {
 	if !s.closed {
 		if wait := linger - time.Since(s.lastSend); wait > 0 {
-			w := native.Wait(env)
-			time.Sleep(wait)
-			w.Done()
+			if _, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+				time.Sleep(wait)
+				return value.NilValue, nil
+			}, nil); err != nil {
+				return value.NilValue, err // the task waits, or was cancelled
+			}
 		}
 		s.shut()
 	}
@@ -575,6 +657,8 @@ func poll(env value.Env, args []value.Value) (value.Value, error) {
 			return value.NilValue, a.Errorf(value.ValueError, "socket %d gives its messages to onmessage", i+1)
 		case sendOnly[s.kind]:
 			return value.NilValue, a.Errorf(value.ValueError, "socket %d is a %s socket, which cannot receive messages", i+1, s.kind)
+		case s.receiving.Held():
+			return value.NilValue, a.Errorf(value.ValueError, "socket %d: a task is waiting in its receive", i+1)
 		}
 		socks[i] = s
 	}

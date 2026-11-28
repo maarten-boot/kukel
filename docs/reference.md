@@ -2603,13 +2603,21 @@ handler; there it is a `TypeError`. When every task waits and nothing
 (no timer, no input or connection on its way) can wake them, the waiting
 `main` gets a `DeadlockError`.
 
-These functions of other modules wait as a task does, so the other tasks
-run meanwhile: `time::sleep`, `readline` and `fs::stdin()->readline()`,
-`net::connect` and `net::lookup`, and `receive` and `wait` of module
-`worker`. The others that wait (reading a connection or a pipe, `accept`,
-`proc`, `zmq`, `p9`, `events::run`) still hold up all tasks until they are
-done. A line of standard input read for a task that is cancelled while it
-waits is not lost: the next `readline` gets it.
+The functions of other modules that wait do so as a task does, so the
+other tasks run meanwhile: `time::sleep`; `readline`, and `readline` and
+`read` of files that wait (standard input, pipes, terminals); `net`
+(`connect`, `lookup`, reading and writing a connection, `accept`,
+`starttls`, a UDP socket's `receive`); `proc` and `process` (`run`,
+`pipe`, a program's `wait`); `worker` (`receive`, `wait`); `zmq`
+(`connect`, `send`, `receive`, the linger of `close`); and
+`events::run()` (its handlers are calls from Go, so they cannot wait).
+What a task waited for when it is cancelled is not lost: a line or data
+read goes to the next read, a connection accepted to the next `accept`, a
+message received to the next `receive`. These still hold up all tasks
+until they are done: `zmq::poll`, `term`'s keys, `tk`'s dialogs, a file's
+`lock` and opening a FIFO, and `p9`. Two tasks that read the same
+connection, file or standard input at once take turns: the second waits
+until the first has its data.
 
 | Function | Description |
 |---|---|

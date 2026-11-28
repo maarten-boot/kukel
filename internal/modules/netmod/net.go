@@ -294,7 +294,12 @@ var past = time.Unix(1, 0)
 // cancelled, by giving it a deadline that has passed (set); stop must be
 // called when the read or write is done.
 func watch(env value.Env, set func(time.Time) error) (stop func()) {
-	done := env.Done()
+	return watchDone(env.Done(), set)
+}
+
+// watchDone is watch for done, an interpreter's Done() taken before (for a
+// goroutine of native.Await).
+func watchDone(done <-chan struct{}, set func(time.Time) error) (stop func()) {
 	if done == nil {
 		return func() {}
 	}
@@ -473,7 +478,8 @@ func lookup(env value.Env, args []value.Value) (value.Value, error) {
 // --- net::Conn ---
 
 // conn is the Go part of a net::Conn. Only the interpreter's goroutine
-// uses it, except the reads of an ondata handler.
+// uses it, except the reads of an ondata handler and the Read or Write of
+// a task's wait (native.Await).
 type conn struct {
 	c             net.Conn
 	buf           []byte        // read from the system, not yet given to the program
@@ -486,6 +492,13 @@ type conn struct {
 	open          *openThings
 	self          value.Value
 	servername    string // TLS, client side: the name the server's certificate was checked for
+
+	// A task that reads or writes waits on a goroutine while other tasks
+	// run (native.Await); a second task that reads (or writes) waits for
+	// the first. The goroutine reads into a buffer of its own: buf is the
+	// interpreter goroutine's alone.
+	reading, writing native.Busy
+	chunkBuf         []byte // what the goroutine reads into (reading makes it its alone)
 }
 
 func newConn(env value.Env, c net.Conn) value.Value {
@@ -545,16 +558,28 @@ func (c *conn) fill(a native.Args, env value.Env, deadline time.Time) error {
 	if c.ended {
 		return io.EOF
 	}
-	c.c.SetReadDeadline(deadline)
-	stop := watch(env, c.c.SetReadDeadline)
-	w := native.Wait(env)
-	if cap(c.buf)-len(c.buf) < chunk {
-		c.buf = append(make([]byte, 0, len(c.buf)+chunk), c.buf...)
+	if c.chunkBuf == nil {
+		c.chunkBuf = make([]byte, chunk)
 	}
-	n, err := c.c.Read(c.buf[len(c.buf) : len(c.buf)+chunk])
-	w.Done()
-	stop()
-	c.buf = c.buf[:len(c.buf)+n]
+	nc, done, buf := c.c, env.Done(), c.chunkBuf
+	r, err := native.Await(env, &c.reading, func() (value.Value, error) { // other tasks run meanwhile
+		nc.SetReadDeadline(deadline)
+		stop := watchDone(done, nc.SetReadDeadline)
+		n, err := nc.Read(buf)
+		stop()
+		return value.MakeInternal(&got{append([]byte(nil), buf[:n]...), err}), nil
+	}, func(v value.Value) { // the task was cancelled: what came stays for the next read
+		g := v.Obj().(*got)
+		c.buf = append(c.buf, g.data...)
+		if g.err != nil && !timedOut(g.err) {
+			c.ended = true
+		}
+	})
+	if err != nil {
+		return err // the task waits, or was cancelled
+	}
+	g := r.Obj().(*got)
+	c.buf, err = append(c.buf, g.data...), g.err
 	switch {
 	case err == nil:
 		return nil
@@ -568,6 +593,12 @@ func (c *conn) fill(a native.Args, env value.Env, deadline time.Time) error {
 	}
 	c.ended = true
 	return a.Errorf(NetError, "the connection is lost: %s", native.NetMessage(err))
+}
+
+// got is what a read on a goroutine got.
+type got struct {
+	data []byte
+	err  error
 }
 
 // take gives the first n bytes of buf as a string and drops them.
@@ -665,12 +696,18 @@ func lines(a native.Args, env value.Env, c *conn) (value.Value, error) {
 
 // put sends s, within the timeout.
 func (c *conn) put(a native.Args, env value.Env, s string) error {
-	c.c.SetWriteDeadline(c.deadline())
-	stop := watch(env, c.c.SetWriteDeadline)
-	w := native.Wait(env)
-	_, err := io.WriteString(c.c, s)
-	w.Done()
-	stop()
+	nc, done, deadline := c.c, env.Done(), c.deadline()
+	r, err := native.Await(env, &c.writing, func() (value.Value, error) { // other tasks run meanwhile
+		nc.SetWriteDeadline(deadline)
+		stop := watchDone(done, nc.SetWriteDeadline)
+		_, err := io.WriteString(nc, s)
+		stop()
+		return value.MakeInternal(&got{err: err}), nil
+	}, nil)
+	if err != nil {
+		return err // the task waits, or was cancelled
+	}
+	err = r.Obj().(*got).err
 	switch {
 	case err == nil:
 		return nil
@@ -754,6 +791,9 @@ func ondata(a native.Args, env value.Env, c *conn) (value.Value, error) {
 	if !isFunction(f) {
 		return value.NilValue, a.TypeError(0, "a function")
 	}
+	if c.reading.Held() {
+		return value.NilValue, a.Errorf(value.ValueError, "a task is reading the connection")
+	}
 	c.handled = true
 	loop := eventsmod.For(env)
 	c.release = loop.Hold()
@@ -821,6 +861,8 @@ type listener struct {
 	open     *openThings
 	stop     chan struct{} // closed when the listener is
 	queue    chan accepted // TLS: the connections whose handshake is done
+
+	accepting native.Busy // a task's accept waits on a goroutine (native.Await)
 }
 
 func listenerMethod(name string, min, max int, fn func(a native.Args, env value.Env, l *listener) (value.Value, error)) value.NativeMethod {
@@ -881,30 +923,51 @@ func (l *listener) shut() {
 // l->accept([timeout]): the next connection, a net::Conn; nil after
 // timeout seconds.
 func accept(a native.Args, env value.Env, l *listener) (value.Value, error) {
-	var expired <-chan time.Time
+	d := time.Duration(-1)
 	if a.Has(0) {
-		d, err := a.Seconds(0, "a usable timeout")
-		if err != nil {
+		var err error
+		if d, err = a.Seconds(0, "a usable timeout"); err != nil {
 			return value.NilValue, err
 		}
-		t := time.NewTimer(d)
-		defer t.Stop()
-		expired = t.C
 	}
-	w := native.Wait(env)
-	defer w.Done()
-	select {
-	case r := <-l.startAccept():
-		l.pending = nil
-		if r.err != nil {
-			return value.NilValue, a.Errorf(NetError, "%s", native.NetMessage(r.err))
+	ch, done := l.startAccept(), env.Done()
+	v, err := native.Await(env, &l.accepting, func() (value.Value, error) { // other tasks run meanwhile
+		var expired <-chan time.Time
+		if d >= 0 {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			expired = t.C
 		}
-		return newConn(env, r.c), nil
-	case <-expired:
+		select {
+		case r := <-ch:
+			return value.MakeInternal(&r), nil
+		case <-expired:
+		case <-done:
+		}
 		return value.NilValue, nil
-	case <-env.Done():
-		return value.NilValue, env.Err()
+	}, func(v value.Value) { // the task was cancelled: the connection is for the next accept
+		r := v.Obj().(*accepted)
+		back := make(chan accepted, 1)
+		back <- *r
+		l.pending = back
+	})
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
 	}
+	if err := env.Err(); err != nil {
+		return value.NilValue, err
+	}
+	if v.IsNil() {
+		return value.NilValue, nil // the time is up (the Accept goes on, for the next accept)
+	}
+	r := v.Obj().(*accepted)
+	if l.queue == nil {
+		l.pending = nil
+	}
+	if r.err != nil {
+		return value.NilValue, a.Errorf(NetError, "%s", native.NetMessage(r.err))
+	}
+	return newConn(env, r.c), nil
 }
 
 // l->onconnect(f): the event loop calls f(conn) for each connection that
@@ -913,6 +976,9 @@ func onconnect(a native.Args, env value.Env, l *listener) (value.Value, error) {
 	f := a.V[0]
 	if !isFunction(f) {
 		return value.NilValue, a.TypeError(0, "a function")
+	}
+	if l.accepting.Held() {
+		return value.NilValue, a.Errorf(value.ValueError, "a task is waiting in accept")
 	}
 	l.handled = true
 	loop := eventsmod.For(env)
@@ -980,6 +1046,8 @@ type udp struct {
 	handled  bool // onmessage takes the packets
 	release  func()
 	open     *openThings
+
+	receiving native.Busy // a task's receive waits on a goroutine (native.Await)
 }
 
 // net::udp(address): a net::UDP bound to address ("udp://127.0.0.1:0",
@@ -1118,30 +1186,48 @@ func (p packet) value() value.Value {
 // u->receive([timeout]): the next packet as [data, from]; nil after
 // timeout seconds.
 func receive(a native.Args, env value.Env, u *udp) (value.Value, error) {
-	var expired <-chan time.Time
+	d := time.Duration(-1)
 	if a.Has(0) {
-		d, err := a.Seconds(0, "a usable timeout")
-		if err != nil {
+		var err error
+		if d, err = a.Seconds(0, "a usable timeout"); err != nil {
 			return value.NilValue, err
 		}
-		t := time.NewTimer(d)
-		defer t.Stop()
-		expired = t.C
 	}
-	w := native.Wait(env)
-	defer w.Done()
-	select {
-	case p := <-u.startRead():
-		u.pending = nil
-		if p.err != nil {
-			return value.NilValue, a.Errorf(NetError, "%s", native.NetMessage(p.err))
+	ch, done := u.startRead(), env.Done()
+	v, err := native.Await(env, &u.receiving, func() (value.Value, error) { // other tasks run meanwhile
+		var expired <-chan time.Time
+		if d >= 0 {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			expired = t.C
 		}
-		return p.value(), nil
-	case <-expired:
+		select {
+		case p := <-ch:
+			return value.MakeInternal(&p), nil
+		case <-expired:
+		case <-done:
+		}
 		return value.NilValue, nil
-	case <-env.Done():
-		return value.NilValue, env.Err()
+	}, func(v value.Value) { // the task was cancelled: the packet is for the next receive
+		back := make(chan packet, 1)
+		back <- *v.Obj().(*packet)
+		u.pending = back
+	})
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
 	}
+	if err := env.Err(); err != nil {
+		return value.NilValue, err
+	}
+	if v.IsNil() {
+		return value.NilValue, nil // the time is up (the read goes on, for the next receive)
+	}
+	p := v.Obj().(*packet)
+	u.pending = nil
+	if p.err != nil {
+		return value.NilValue, a.Errorf(NetError, "%s", native.NetMessage(p.err))
+	}
+	return p.value(), nil
 }
 
 // u->onmessage(f): the event loop calls f(data, from) for each packet;
@@ -1150,6 +1236,9 @@ func onmessage(a native.Args, env value.Env, u *udp) (value.Value, error) {
 	f := a.V[0]
 	if !isFunction(f) {
 		return value.NilValue, a.TypeError(0, "a function")
+	}
+	if u.receiving.Held() {
+		return value.NilValue, a.Errorf(value.ValueError, "a task is waiting in receive")
 	}
 	u.handled = true
 	loop := eventsmod.For(env)

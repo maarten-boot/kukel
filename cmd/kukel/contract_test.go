@@ -30,7 +30,7 @@ var waitExempt = map[string]string{
 	"netmod/tls.go: handshakes":  "a TLS listener's own goroutine (go l.handshakes in listen): the interpreter does not wait",
 	"processmod/job.go: StopAll": "kukel's signal goroutine calls it, ending the programs before kukel ends: no interpreter waits",
 	"processmod/job.go: watch":   "a job's own goroutine (go j.watch() in start): the interpreter does not wait",
-	"processmod/job.go: wait":    "its callers, runJob and Child::wait, wait under native.Wait already",
+	"processmod/job.go: waitFor": "it runs in native.Await (runJob, Child::wait), or under wait's callers' native.Wait",
 }
 
 // TestModulesWait checks that the Go functions of the modules that wait

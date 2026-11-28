@@ -331,11 +331,10 @@ func (j *job) stop() {
 	})
 }
 
-// wait waits for the job's end, at most timeout (nil: as long as it
-// takes). finished is false when the timeout passed first. When the
-// program is cancelled meanwhile, the job is ended and waited for, and the
-// cancellation is the error.
-func (j *job) wait(env value.Env, timeout *time.Duration) (finished bool, err error) {
+// waitFor waits for the job to end, at most timeout (nil: no limit), or
+// until done (an interpreter's Done(), taken before: it runs on a
+// goroutine of native.Await) stops it; whether it finished.
+func (j *job) waitFor(done <-chan struct{}, timeout *time.Duration) (finished bool) {
 	var limit <-chan time.Time
 	if timeout != nil {
 		t := time.NewTimer(*timeout)
@@ -346,18 +345,15 @@ func (j *job) wait(env value.Env, timeout *time.Duration) (finished bool, err er
 	case <-j.done:
 		finished = true
 	case <-limit:
-	case <-env.Done():
+	case <-done:
 		j.stop()
 		<-j.done
-		if e := env.Err(); e != nil {
-			return true, e
-		}
 		finished = true
 	}
 	if finished && stopping.Load() {
 		select {} // kukel ends by the signal that made StopAll run
 	}
-	return finished, nil
+	return finished
 }
 
 // result gives run's map for the job, which has ended.

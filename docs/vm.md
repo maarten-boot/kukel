@@ -662,7 +662,9 @@ what the program can reach. `busy` (`native.Busy`) makes a second task
 that wants the same resource (standard input) wait until the first's `fn`
 is done; `drop` gets a result whose task was cancelled meanwhile. What
 woke a task holds only for the first Go call after the wake, the one that
-runs again (`thread.armed`): `callBuiltin`, `invokeGo` and a generator
+runs again (`thread.armed`; a function that must not redo what it did
+before its `Await`, such as starting a program, asks `native.Resumed`
+first): `callBuiltin`, `invokeGo` and a generator
 written in Go drop what that call did not take (`disarm`), so no later
 wait gets it.
 

@@ -54,6 +54,19 @@ type awaitEnv interface {
 	Await(busy *Busy, fn func() (value.Value, error), drop func(value.Value)) (value.Value, error)
 }
 
+// Resumed gives the result of the function's Await when its call runs
+// again after the wait (ok), for a function that must not redo what it did
+// before Await (start a program): it asks first, and returns v, err when
+// ok. Await itself does the same for other functions.
+func Resumed(env value.Env) (v value.Value, err error, ok bool) {
+	if e, is := env.(resumer); is {
+		if v, err, ok = e.Resumed(); ok && err == ErrFreed {
+			return value.NilValue, nil, false
+		}
+	}
+	return v, err, ok
+}
+
 // Busy marks a resource that a task's fn (Await) is using. Only the
 // interpreter's goroutine uses it; the zero value is free.
 type Busy struct {
