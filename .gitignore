@@ -11,3 +11,6 @@ dist/
 # Sidecar files of image editors (darktable, digiKam, ...)
 *.xmp
 _booklet-*/
+
+# Files left for the user to read or run (scripts, reports); never committed
+/tmp/
