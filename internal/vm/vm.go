@@ -146,8 +146,9 @@ type VM struct {
 	genResult value.Value     // what run returns with errGenReturn, and the stack depth then
 	genSP     int
 
-	root  *thread // the main thread: where Go calls in
-	sched *sched  // the tasks (task.go); nil until a task is made or waits
+	root  *thread      // the main thread: where Go calls in
+	sched *sched       // the tasks (task.go); nil until a task is made or waits
+	async chan awaited // the ends of the fns of Await (await.go)
 
 	// WaitTasks makes Run wait, when main returns, until all tasks have
 	// ended (kukel run -tasks wait); without it they are dropped, unless
@@ -756,9 +757,14 @@ func (vm *VM) callBuiltin(b *value.BuiltinObj, argc int) error {
 		s.countGo(b, nil)
 		err := vm.callGo(argc, func(args []value.Value) (value.Value, error) { return b.Fn(vm, args) })
 		vm.afterGo()
+		vm.disarm()
 		return err
 	}
-	return vm.callGo(argc, func(args []value.Value) (value.Value, error) { return b.Fn(vm, args) })
+	err := vm.callGo(argc, func(args []value.Value) (value.Value, error) { return b.Fn(vm, args) })
+	if vm.th.armed {
+		vm.disarm()
+	}
+	return err
 }
 
 // afterGo takes a sample after a call of a Go function while profiling, if
@@ -789,9 +795,14 @@ func (vm *VM) invokeGo(m *value.MethodObj, recv value.Value, argc int) error {
 		s.countGo(nil, m)
 		err := vm.invokeGoNow(m, recv, argc)
 		vm.afterGo()
+		vm.disarm()
 		return err
 	}
-	return vm.invokeGoNow(m, recv, argc)
+	err := vm.invokeGoNow(m, recv, argc)
+	if vm.th.armed {
+		vm.disarm()
+	}
+	return err
 }
 
 func (vm *VM) invokeGoNow(m *value.MethodObj, recv value.Value, argc int) error {

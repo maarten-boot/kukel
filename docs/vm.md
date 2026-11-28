@@ -647,8 +647,24 @@ The scheduler runs inside the main thread's outermost `execute`: when main
 parks, `execute` runs the other tasks (`runTask`, each in an `execute` of
 its own thread that returns at its next park) until main is woken, then
 runs main's call instruction again. With no ready task, it waits for the
-first timer; with none, main gets a `DeadlockError`. A fatal exception in
-a task (exit, the step limit, cancellation) ends main too.
+first timer or the end of an `Await` (below); with neither, main gets a
+`DeadlockError`. A fatal exception in a task (exit, the step limit,
+cancellation) ends main too.
+
+**Waits of Go functions** (`time::sleep`, `readline`, ...) go through
+`native.Await(env, busy, fn, drop)`, which the VM implements
+(`internal/vm/await.go`). With no other task (or where the task cannot
+park), `fn` runs at once, as before. Else the task parks and `fn` runs on
+a goroutine; its end goes through a channel (`VM.async`) to the
+scheduler, which takes it while it switches tasks (`poll`) or waits for it
+when no task is ready (`idle`), and wakes the task. `fn` must not touch
+what the program can reach. `busy` (`native.Busy`) makes a second task
+that wants the same resource (standard input) wait until the first's `fn`
+is done; `drop` gets a result whose task was cancelled meanwhile. What
+woke a task holds only for the first Go call after the wake, the one that
+runs again (`thread.armed`): `callBuiltin`, `invokeGo` and a generator
+written in Go drop what that call did not take (`disarm`), so no later
+wait gets it.
 
 ## 5. Instruction set
 

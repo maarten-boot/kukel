@@ -2,12 +2,12 @@ package vm
 
 import (
 	"container/heap"
-	"errors"
 	"fmt"
 	"io"
 	"time"
 
 	"github.com/maarten-boot/kukel/internal/bytecode"
+	"github.com/maarten-boot/kukel/internal/native"
 	"github.com/maarten-boot/kukel/internal/value"
 )
 
@@ -32,7 +32,7 @@ import (
 // since its Go caller would have to wait too: it is a TypeError.
 
 // ErrPark is what a Go function returns after Park: the task waits.
-var ErrPark = errors.New("the task waits")
+var ErrPark = native.ErrPark
 
 type taskState uint8
 
@@ -78,13 +78,14 @@ type waiter struct {
 
 // sched is the VM's scheduler: made on first use.
 type sched struct {
-	main   *Task
-	runq   []*Task
-	head   int // runq[head:] is the queue
-	timers timerHeap
-	live   int     // tasks that have not ended, main not counted
-	nextID int     //
-	failed []*Task // ended by an exception nobody joined (reported by End)
+	main    *Task
+	runq    []*Task
+	head    int // runq[head:] is the queue
+	timers  timerHeap
+	live    int     // tasks that have not ended, main not counted
+	pending int     // fns of Await running on goroutines (await.go)
+	nextID  int     //
+	failed  []*Task // ended by an exception nobody joined (reported by End)
 }
 
 type timer struct {
@@ -114,6 +115,7 @@ func (vm *VM) tasks() *sched {
 		main := &Task{vm: vm, name: "main", th: vm.root, state: taskRunning, started: true}
 		vm.root.task = main
 		vm.sched = &sched{main: main, nextID: 1}
+		vm.async = make(chan awaited, 16)
 	}
 	return vm.sched
 }
@@ -235,18 +237,26 @@ func (vm *VM) Wake(t *Task, seq uint64, v value.Value, err error) bool {
 }
 
 // Resumed gives what woke the running task, if it was woken: true once
-// after each wake, for the Go function that parked (called again).
+// after each wake, for the Go function that parked (called again), and
+// only during that call (thread.armed).
 func (vm *VM) Resumed() (value.Value, error, bool) {
-	if vm.sched == nil {
+	if vm.sched == nil || !vm.th.armed {
 		return value.NilValue, nil, false
 	}
 	t := vm.CurrentTask()
-	if !t.woken {
-		return value.NilValue, nil, false
+	v, err, ok := t.wakeV, t.wakeErr, t.woken
+	vm.disarm()
+	return v, err, ok
+}
+
+// disarm drops what woke the running task (see thread.armed).
+func (vm *VM) disarm() {
+	if th := vm.th; th.armed {
+		th.armed = false
+		if t := th.task; t != nil {
+			t.woken, t.wakeV, t.wakeErr = false, value.NilValue, nil
+		}
 	}
-	v, err := t.wakeV, t.wakeErr
-	t.woken, t.wakeV, t.wakeErr = false, value.NilValue, nil
-	return v, err, true
 }
 
 // WakeAt wakes t from wait seq at time at, with v.
@@ -352,6 +362,7 @@ func (vm *VM) runTask(t *Task) error {
 	prev := vm.th
 	vm.th = t.th
 	t.state = taskRunning
+	t.th.armed = t.woken
 	defer func() { vm.th = prev }()
 	var r value.Value
 	var err error
@@ -400,9 +411,11 @@ func (vm *VM) schedule() error {
 	s := vm.tasks()
 	main := s.main
 	for {
+		vm.poll()
 		t := s.pop()
 		if t == main {
 			main.state = taskRunning
+			main.th.armed = main.woken
 			return nil
 		}
 		if t != nil {
@@ -411,8 +424,8 @@ func (vm *VM) schedule() error {
 			}
 			continue
 		}
-		if len(s.timers) > 0 {
-			if err := vm.sleepUntilTimer(); err != nil {
+		if len(s.timers) > 0 || s.pending > 0 {
+			if err := vm.idle(); err != nil {
 				return err
 			}
 			continue
@@ -433,26 +446,14 @@ func (vm *VM) deadlock() error {
 	return value.Errorf("DeadlockError", "all tasks wait, and nothing can wake them (%d besides main)", s.live)
 }
 
-// sleepUntilTimer waits for the first timer and wakes the tasks whose time
-// has come. Cancelling the VM stops the wait.
-func (vm *VM) sleepUntilTimer() error {
-	s := vm.tasks()
-	if d := time.Until(s.timers[0].at); d > 0 {
-		vm.flush()
-		w := time.NewTimer(d)
-		select {
-		case <-w.C:
-		case <-vm.Done():
-			w.Stop()
-			return vm.Err()
-		}
-	}
+// fireTimers wakes the tasks whose time has come.
+func (vm *VM) fireTimers() {
+	s := vm.sched
 	now := time.Now()
 	for len(s.timers) > 0 && !s.timers[0].at.After(now) {
 		tm := heap.Pop(&s.timers).(timer)
 		vm.Wake(tm.t, tm.seq, tm.v, nil)
 	}
-	return nil
 }
 
 // flush writes out buffered output before the VM waits, as the waits of
@@ -476,6 +477,7 @@ func (vm *VM) RunTasks() error {
 	vm.th = vm.root
 	defer func() { vm.th = prev }()
 	for s.live > 0 {
+		vm.poll()
 		t := s.pop()
 		if t != nil {
 			if err := vm.runTask(t); err != nil {
@@ -483,8 +485,8 @@ func (vm *VM) RunTasks() error {
 			}
 			continue
 		}
-		if len(s.timers) > 0 {
-			if err := vm.sleepUntilTimer(); err != nil {
+		if len(s.timers) > 0 || s.pending > 0 {
+			if err := vm.idle(); err != nil {
 				return err
 			}
 			continue

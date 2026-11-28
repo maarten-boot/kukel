@@ -451,10 +451,20 @@ func readline(a native.Args, env value.Env, f *file) (value.Value, error) {
 	if err != nil {
 		return value.NilValue, err
 	}
-	if f.waits {
-		defer native.Wait(env).Done()
+	var line string
+	switch {
+	case f.std == stdin: // shared with the built-in readline; other tasks run while it waits
+		var wait error
+		if line, err, wait = native.StdinLine(env); wait != nil {
+			return value.NilValue, wait // the task waits, or was cancelled
+		}
+	case f.waits:
+		w := native.Wait(env)
+		line, err = r.ReadString('\n')
+		w.Done()
+	default:
+		line, err = r.ReadString('\n')
 	}
-	line, err := r.ReadString('\n')
 	if err != nil && err != io.EOF {
 		return value.NilValue, ioError(a, err)
 	}
@@ -499,10 +509,25 @@ func read(a native.Args, env value.Env, f *file) (value.Value, error) {
 		}
 		src = io.LimitReader(r, n)
 	}
+	var pending string
+	if f.std == stdin { // what a readline read for a task that did not take it comes first
+		if pending, err = native.StdinPending(env); err != nil {
+			return value.NilValue, err
+		}
+		if a.Has(0) && int64(len(pending)) >= a.V[0].AsInt() {
+			n := a.V[0].AsInt()
+			native.StdinUnread(env, pending[n:])
+			return value.MakeString(pending[:n]), nil
+		}
+		if a.Has(0) {
+			src = io.LimitReader(r, a.V[0].AsInt()-int64(len(pending)))
+		}
+	}
 	if f.waits {
 		defer native.Wait(env).Done()
 	}
 	data, err := io.ReadAll(src)
+	data = append([]byte(pending), data...)
 	if err != nil {
 		return value.NilValue, ioError(a, err)
 	}

@@ -37,7 +37,9 @@ var waitExempt = map[string]string{
 // (a select without default, a channel receive, time.Sleep) call
 // native.Wait, so that the program's output is written out first and
 // kukel profile -cpu leaves the wait out. A function started with go is
-// not the interpreter waiting, and is left out.
+// not the interpreter waiting, and is left out; so is the function given
+// to native.Await, which calls native.Wait itself when the interpreter
+// waits, and else runs it on a goroutine while other tasks run.
 func TestModulesWait(t *testing.T) {
 	files, err := filepath.Glob("../../internal/modules/*/*.go")
 	if err != nil || len(files) == 0 {
@@ -59,6 +61,15 @@ func TestModulesWait(t *testing.T) {
 			if g, ok := n.(*ast.GoStmt); ok {
 				if f, ok := g.Call.Fun.(*ast.FuncLit); ok {
 					started[f] = true
+				}
+			}
+			if c, ok := n.(*ast.CallExpr); ok {
+				if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "Await" {
+					if x, ok := s.X.(*ast.Ident); ok && x.Name == "native" && len(c.Args) > 2 {
+						if f, ok := c.Args[2].(*ast.FuncLit); ok {
+							started[f] = true
+						}
+					}
 				}
 			}
 			return true

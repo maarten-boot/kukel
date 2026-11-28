@@ -73,6 +73,15 @@ func (q *queue) push(v value.Value) bool {
 	return true
 }
 
+// unpop puts v back in front: a message taken for a task that was
+// cancelled before it got it.
+func (q *queue) unpop(v value.Value) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.items = append([]value.Value{v}, q.items...)
+	q.signal()
+}
+
 // close ends the queue: once its messages are taken, pop gives no more.
 func (q *queue) close() {
 	q.mu.Lock()
@@ -324,11 +333,20 @@ func receive(a native.Args, env value.Env, q *queue, timeoutArg int) (value.Valu
 	if callbacks {
 		return value.NilValue, a.Errorf(value.ValueError, "messages go to the onmessage handler, receive() cannot take them")
 	}
-	var waiting native.Waiter
-	v, _ := q.pop(timeout, env.Done(), func() { waiting = native.Wait(env) })
-	waiting.Done()
+	done := env.Done()
+	v, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+		v, _ := q.pop(timeout, done, nil)
+		return v, nil
+	}, func(v value.Value) {
+		if !v.IsNil() {
+			q.unpop(v) // the task was cancelled: the message stays first
+		}
+	})
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
+	}
 	if err := env.Err(); err != nil {
-		return value.NilValue, err // cancelled
+		return value.NilValue, err // the program was cancelled
 	}
 	return v, nil
 }
@@ -416,12 +434,20 @@ func init() {
 		// gives a WorkerError.
 		"wait": method("wait", 0, 0, func(a native.Args, env value.Env, w *worker) (value.Value, error) {
 			if w.state() == "running" {
-				defer native.Wait(env).Done()
-			}
-			select {
-			case <-w.done:
-			case <-env.Done():
-				return value.NilValue, env.Err()
+				done := env.Done()
+				_, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+					select {
+					case <-w.done:
+					case <-done:
+					}
+					return value.NilValue, nil
+				}, nil)
+				if err != nil {
+					return value.NilValue, err
+				}
+				if err := env.Err(); err != nil {
+					return value.NilValue, err
+				}
 			}
 			if w.err != nil {
 				return value.NilValue, w.failure()

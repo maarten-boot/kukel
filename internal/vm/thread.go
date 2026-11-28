@@ -22,6 +22,12 @@ type thread struct {
 	// calls == entryCalls.
 	execs, calls, entryCalls int
 	task                     *Task // the task whose thread this is (nil until tasks are used)
+
+	// armed: the task was woken with something for the Go function that
+	// parked (Resumed). It holds only for the first Go call after the
+	// wake, the one that runs again: then disarm drops what it did not
+	// take, so that no later wait gets it.
+	armed bool
 }
 
 // newThread returns a thread with an empty stack of n entries.

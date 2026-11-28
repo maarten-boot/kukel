@@ -2674,7 +2674,7 @@ VM; cooperative tasks; a module `task` first; an option for what happens
 when `main` returns. The register VM is a later, separate step. The open
 questions of 16.8 were all answered as proposed the same day. Step 1
 of 16.4 built (2026-11-28); step 2 left out (see *As built, step 2*);
-step 3 built (2026-11-28).*
+step 3 built (2026-11-28); step 4 part 1 built (2026-11-28).*
 
 *As built, step 1*: the value stack, `sp`, the frames, the try handlers
 and the generators of for-each loops (with `loopClosing`) are a `thread`
@@ -2714,6 +2714,25 @@ to standard error by `VM.End` (F-81). (6) A task cancelled before it
 started ends without running; `cancel` of a running task takes effect at
 its next wait. (7) Tested in `internal/modules/taskmod/task_test.go`; the
 example in reference.md §11 is run by its tests.
+
+*As built, step 4, part 1* (2026-11-28, branch `async-waits`): a Go
+function waits in `native.Await(env, busy, fn, drop)`: with no other task
+it calls `fn` as before; else the task parks, `fn` runs on a goroutine,
+and the scheduler takes its end from a channel, between tasks or while
+none is ready (vm.md §4.15). `native.Busy` queues the tasks that want a
+resource another task's `fn` is using (standard input); `drop` gets a
+result whose task was cancelled (a connection is closed, a worker's
+message goes back to the front). A wake holds only for the call that runs
+again (`thread.armed`), so a function that does not ask for it (`wait()` of
+a worker that has ended meanwhile) leaves nothing for a later wait. Done:
+`time::sleep`, `readline` and `fs::stdin()->readline()` (sharing a line
+read for a cancelled task, `native.StdinLine`), `net::connect`,
+`net::lookup`, `worker::receive`, `Worker::receive` and `wait`. Left for
+part 2, each with state that the interpreter's goroutine uses too: reading
+and writing connections, `accept`, UDP, TLS handshakes, files that wait
+(pipes, terminals, FIFOs), `proc` and `process`, `zmq`, `p9`, `term`,
+`events::run` (16.4: becomes part of the scheduler), and the profile's
+`-cpu` (a wait on a goroutine is not reported as waiting).
 
 ### 16.1 Background
 

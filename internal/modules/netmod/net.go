@@ -260,8 +260,20 @@ func endpoint(addr net.Addr) string {
 // contextOf gives a context that ends when the program is cancelled; stop
 // must be called when the call is done.
 func contextOf(env value.Env) (ctx context.Context, stop func()) {
+	return contextFrom(env.Done())
+}
+
+// dialed carries the error of a dial or lookup out of native.Await (Go's
+// error, made into the module's message on the interpreter's goroutine).
+type dialed struct{ err error }
+
+func (d dialed) Error() string { return d.err.Error() }
+
+// contextFrom is contextOf for done, an interpreter's Done() taken before
+// (for a goroutine of native.Await).
+func contextFrom(done <-chan struct{}) (ctx context.Context, stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
-	if done := env.Done(); done != nil {
+	if done != nil {
 		end := make(chan struct{})
 		go func() {
 			select {
@@ -341,16 +353,30 @@ func connect(env value.Env, args []value.Value) (value.Value, error) {
 			return value.NilValue, err
 		}
 	}
-	ctx, stop := contextOf(env)
-	defer stop()
-	w := native.Wait(env)
+	done := env.Done()
+	r, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+		ctx, stop := contextFrom(done)
+		defer stop()
+		var c net.Conn
+		var err error
+		if cfg != nil {
+			c, err = (&tls.Dialer{NetDialer: &d, Config: cfg}).DialContext(ctx, "tcp", addr)
+		} else {
+			c, err = d.DialContext(ctx, network, addr)
+		}
+		if err != nil {
+			return value.NilValue, dialed{err}
+		}
+		return value.MakeInternal(c), nil
+	}, func(v value.Value) { v.Obj().(net.Conn).Close() }) // the task was cancelled while it connected
 	var c net.Conn
-	if cfg != nil {
-		c, err = (&tls.Dialer{NetDialer: &d, Config: cfg}).DialContext(ctx, "tcp", addr)
+	if de, ok := err.(dialed); ok {
+		err = de.err
+	} else if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
 	} else {
-		c, err = d.DialContext(ctx, network, addr)
+		c = r.Obj().(net.Conn)
 	}
-	w.Done()
 	if err != nil {
 		if env.Err() != nil {
 			return value.NilValue, env.Err()
@@ -421,22 +447,27 @@ func lookup(env value.Env, args []value.Value) (value.Value, error) {
 	if host == "" {
 		return value.NilValue, a.Errorf(value.ValueError, "no host name")
 	}
-	ctx, stop := contextOf(env)
-	defer stop()
-	w := native.Wait(env)
-	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
-	w.Done()
-	if err != nil {
+	done := env.Done()
+	r, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+		ctx, stop := contextFrom(done)
+		defer stop()
+		addrs, err := net.DefaultResolver.LookupHost(ctx, host)
+		if err != nil {
+			return value.NilValue, dialed{err}
+		}
+		vs := make([]value.Value, len(addrs))
+		for i, s := range addrs {
+			vs[i] = value.MakeString(s)
+		}
+		return value.MakeVector(vs), nil
+	}, nil)
+	if de, ok := err.(dialed); ok {
 		if env.Err() != nil {
 			return value.NilValue, env.Err()
 		}
-		return value.NilValue, a.Errorf(NetError, "%s", native.NetMessage(err))
+		return value.NilValue, a.Errorf(NetError, "%s", native.NetMessage(de.err))
 	}
-	vs := make([]value.Value, len(addrs))
-	for i, s := range addrs {
-		vs[i] = value.MakeString(s)
-	}
-	return value.MakeVector(vs), nil
+	return r, err
 }
 
 // --- net::Conn ---

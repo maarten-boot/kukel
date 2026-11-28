@@ -206,15 +206,20 @@ func sleep(env value.Env, args []value.Value) (value.Value, error) {
 	if err != nil {
 		return value.NilValue, err
 	}
-	defer native.Wait(env).Done()
-	t := stdtime.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
+	done := env.Done()
+	v, err := native.Await(env, nil, func() (value.Value, error) { // other tasks run meanwhile
+		t := stdtime.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-done: // the program was cancelled
+		}
 		return value.NilValue, nil
-	case <-env.Done(): // the program was cancelled
-		return value.NilValue, env.Err()
+	}, nil)
+	if err == nil {
+		err = env.Err()
 	}
+	return v, err
 }
 
 // time::Time::fromunix(seconds): the time that many seconds after

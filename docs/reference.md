@@ -2600,7 +2600,16 @@ A wait is possible in the code of a task (and of `main`), and in the step
 of a generator that a `for` loop runs, but not inside a function that Go
 code called: a `sort` comparator, a generator's `next()`, an event
 handler; there it is a `TypeError`. When every task waits and nothing
-(no timer) can wake them, the waiting `main` gets a `DeadlockError`.
+(no timer, no input or connection on its way) can wake them, the waiting
+`main` gets a `DeadlockError`.
+
+These functions of other modules wait as a task does, so the other tasks
+run meanwhile: `time::sleep`, `readline` and `fs::stdin()->readline()`,
+`net::connect` and `net::lookup`, and `receive` and `wait` of module
+`worker`. The others that wait (reading a connection or a pipe, `accept`,
+`proc`, `zmq`, `p9`, `events::run`) still hold up all tasks until they are
+done. A line of standard input read for a task that is cancelled while it
+waits is not lost: the next `readline` gets it.
 
 | Function | Description |
 |---|---|

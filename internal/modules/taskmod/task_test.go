@@ -3,6 +3,7 @@ package taskmod_test
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -218,5 +219,103 @@ func TestCancelWhileSleeping(t *testing.T) {
 	var ke *kukel.Error
 	if !errors.As(err, &ke) || ke.Kind != "CancelledError" || time.Since(start) > 5*time.Second {
 		t.Errorf("got %v after %v", err, time.Since(start))
+	}
+}
+
+// runWith runs src (use task; and use names are added) with stdin.
+func runWith(t *testing.T, src string, stdin io.Reader, uses ...string) (string, error) {
+	t.Helper()
+	head := "use task;\n"
+	for _, u := range uses {
+		head += "use " + u + ";\n"
+	}
+	p, err := kukel.CompileSource("t.kkl", head+src, kukel.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	in, err := kukel.New(p, kukel.Options{Stdout: &out, Stderr: &out, Stdin: stdin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	_, err = in.Run()
+	return out.String(), err
+}
+
+// Waits of Go functions (time::sleep, readline, worker, net) let the
+// other tasks run (docs/future.md §16.4, step 4).
+func TestWaitsLetOthersRun(t *testing.T) {
+	start := time.Now()
+	out, err := runWith(t, `
+main() {
+    local ts = [];
+    for (local i = 0; i < 5; i++) push(ts, task::spawn(fn(n) { time::sleep(0.2); return n; }, i));
+    local s = 0;
+    for (local x in ts) s += x->join();
+    time::sleep(0.01);
+    println(s);
+}`, nil, "time")
+	if err != nil || out != "10\n" || time.Since(start) > 900*time.Millisecond {
+		t.Errorf("sleeps: %v, %q after %v (5 sleeps of 0.2 s at the same time)", err, out, time.Since(start))
+	}
+
+	out, err = runWith(t, `
+main() {
+    local r = task::spawn(fn() { return readline(); });
+    local b = task::spawn(fn() { println("b runs"); });
+    println("got", r->join(), readline(), readline());
+}`, strings.NewReader("a\nz\n"))
+	if err != nil || out != "b runs\ngot a z nil\n" {
+		t.Errorf("readline: %v, %q", err, out)
+	}
+
+	out, err = runWith(t, `
+main() {
+    local ln = net::listen("tcp://127.0.0.1:0");
+    local client = task::spawn(fn() { local c = net::connect(ln->endpoint()); c->close(); return "connected"; });
+    println(len(net::lookup("localhost")) > 0);
+    println(client->join());
+    ln->close();
+}`, nil, "net")
+	if err != nil || out != "true\nconnected\n" {
+		t.Errorf("net: %v, %q", err, out)
+	}
+
+	out, err = runWith(t, `
+echo() { for (local m = worker::receive(); m != nil; m = worker::receive()) worker::send(m * 2); }
+main() {
+    local w = worker::start(echo);
+    local ticks = 0;
+    local ticker = task::spawn(fn() { while (!w->done()) { ticks++; task::sleep(0.005); } });
+    local r = task::spawn(fn() { w->send(21); local v = w->receive(); w->stop(); w->wait(); return v; });
+    println(r->join());
+    ticker->join();
+    println(ticks > 0);
+}`, nil, "worker")
+	if err != nil || out != "42\ntrue\n" {
+		t.Errorf("worker: %v, %q", err, out)
+	}
+}
+
+// A task cancelled while it waits for standard input loses nothing: the
+// line read for it goes to the next readline.
+func TestCancelledReadKeepsLine(t *testing.T) {
+	pr, pw := io.Pipe()
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		pw.Write([]byte("kept\nnext\n"))
+		pw.Close()
+	}()
+	out, err := runWith(t, `
+main() {
+    local a = task::spawn(fn() { return readline(); });
+    task::pass();
+    a->cancel();
+    try { a->join(); } catch (e) { println(e->kind); }
+    println(readline(), readline(), readline());
+}`, pr)
+	if err != nil || out != "CancelledError\nkept next nil\n" {
+		t.Errorf("%v, %q", err, out)
 	}
 }

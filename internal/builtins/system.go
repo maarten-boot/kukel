@@ -32,9 +32,10 @@ func init() {
 		if err := wantArgs("readline", args, 0); err != nil {
 			return value.NilValue, err
 		}
-		waiting := native.Wait(env) // flushes: a prompt printed before must be visible
-		line, err := env.Stdin().ReadString('\n')
-		waiting.Done()
+		line, err, wait := native.StdinLine(env) // waits (other tasks run meanwhile), after flushing: a prompt printed before must be visible
+		if wait != nil {
+			return value.NilValue, wait // the task waits, or was cancelled
+		}
 		if err != nil && err != io.EOF {
 			return value.NilValue, value.Errorf(value.IOError, "readline: %v", err)
 		}
