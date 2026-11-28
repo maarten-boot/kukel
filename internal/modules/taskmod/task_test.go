@@ -1,0 +1,215 @@
+package taskmod_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/maarten-boot/kukel"
+)
+
+// run runs src (use task; is added) and gives what it printed (standard
+// output, then standard error), the exit code and the error.
+func run(t *testing.T, src string, opts kukel.Options) (string, int, error) {
+	t.Helper()
+	p, err := kukel.CompileSource("t.kkl", "use task;\n"+src, kukel.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut strings.Builder
+	opts.Stdout, opts.Stderr = &out, &errOut
+	in, err := kukel.New(p, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := in.Run()
+	in.Close()
+	return out.String() + errOut.String(), code, err
+}
+
+func TestTasks(t *testing.T) {
+	tests := []struct {
+		name, src, want string
+		code            int
+	}{
+		{"channel and join", `
+worker(ch, n) { for (local i = 0; i < n; i++) ch->send(i); ch->close(); return "sent " + str(n); }
+main() {
+    local ch = task::chan();
+    local t = task::spawn(worker, ch, 3);
+    for (local v in ch) println("got", v);
+    println(t->join(), t, t->done());
+}`, "got 0\ngot 1\ngot 2\nsent 3 task::Task(1 worker) true\n", 0},
+		{"turns in order", `
+ping(name, n) { for (local i = 0; i < n; i++) { println(name, i); task::pass(); } }
+main() { task::spawn(ping, "a", 3); task::spawn(ping, "b", 3); task::wait(); }`,
+			"a 0\nb 0\na 1\nb 1\na 2\nb 2\n", 0},
+		{"main is task 0", `main() { local m = task::current(); println(m, m->id(), m->name(), m->done()); }`,
+			"task::Task(0 main) 0 main false\n", 0},
+		{"buffered", `main() { local b = task::chan(2); b->send(1); b->send(2); println(str(b), b->len(), b->cap()); println(b->recv(), b); }`,
+			"task::Chan(2/2) 2 2\n1 task::Chan(1/2)\n", 0},
+		{"buffered sender waits", `
+main() {
+    local b = task::chan(1);
+    local t = task::spawn(fn() { for (local i = 0; i < 3; i++) { b->send(i); println("sent", i); } b->close(); });
+    task::pass();
+    for (local v in b) println("got", v);
+}`, "sent 0\ngot 0\ngot 1\nsent 1\nsent 2\ngot 2\n", 0},
+		{"alt", `
+main() {
+    local a = task::chan(), b = task::chan(1);
+    b->send("x");
+    println(task::alt([a, b]));
+    println(task::alt([a], 0));
+    println(task::alt([a], 0.01));
+    task::spawn(fn() { a->send(5); });
+    println(task::alt([b, a]));
+    a->close();
+    println(task::alt([b, a]));
+}`, "[1, \"x\"]\n[nil, nil]\n[nil, nil]\n[1, 5]\n[1, nil]\n", 0},
+		{"alt waits on many", `
+main() {
+    local cs = [task::chan(), task::chan(), task::chan()];
+    for (local i = 0; i < 20; i++) {
+        task::spawn(fn(c, v) { c->send(v); }, cs[i % 3], i);
+        local r = task::alt(cs);
+        if (r[1] != i) println("wrong", r, i);
+    }
+    println("ok");
+}`, "ok\n", 0},
+		{"sleep", `main() { local s = task::spawn(fn() { task::sleep(0.02); return "slept"; }); println(s->join()); task::sleep(0); }`, "slept\n", 0},
+		{"exception through join", `
+main() {
+    local bad = task::spawn(fn() { throw new Error("boom"); });
+    try { bad->join(); } catch (e) { println(e->kind, e->message, len(e->trace) > 0); }
+    try { bad->join(); } catch (e) { println("again", e->message); }
+}`, "Error boom true\nagain boom\n", 0},
+		{"cancel a waiting task", `
+main() {
+    local c = task::spawn(fn() { try { task::sleep(10); } finally { println("finally runs"); } });
+    task::pass();
+    c->cancel();
+    try { c->join(); } catch (e) { println(e->kind, e->message); }
+}`, "finally runs\nCancelledError task 1 (main/fn@4) was cancelled\n", 0},
+		{"cancel a running task", `
+main() {
+    local c = task::spawn(fn() { task::current()->cancel(); println("runs on"); task::pass(); println("never"); });
+    try { c->join(); } catch (e) { println(e->kind); }
+}`, "runs on\nCancelledError\n", 0},
+		{"cancel before start", `
+main() {
+    local t = task::spawn(fn() { println("never"); });
+    t->cancel();
+    try { t->join(); } catch (e) { println(e->kind); }
+    println(t->done());
+}`, "CancelledError\ntrue\n", 0},
+		{"closed channel", `
+main() {
+    local c = task::chan(1);
+    c->send(5); c->close(); c->close();
+    println(c->recv(), c->recv(), c->closed());
+    try { c->send(1); } catch (e) { println(e->message); }
+    local d = task::chan();
+    local s = task::spawn(fn() { try { d->send(1); } catch (x) { println("sender:", x->message); } });
+    local e = task::chan();
+    local r = task::spawn(fn() { println("receiver:", e->recv()); });
+    task::pass();
+    d->close(); e->close();
+    s->join(); r->join();
+}`, "5 nil true\ntask::Chan::send: the channel is closed\nsender: task::Chan::send: the channel was closed\nreceiver: nil\n", 0},
+		{"spawn a built-in", `main() { local t = task::spawn(task::sleep, 0.01); println(t->join()); task::spawn(println, "from println")->join(); }`,
+			"nil\nfrom println\n", 0},
+		{"wait gives the code", `main() { task::spawn(fn() { task::sleep(0.01); println("task"); }); return task::wait(3); }`, "task\n", 3},
+		{"main ends the tasks", `main() { task::spawn(fn() { println("never"); }); println("main"); }`, "main\n", 0},
+		{"unjoined failure is reported", `main() { task::spawn(fn() { throw new Error("nobody joins me"); }); task::wait(); println("main goes on"); }`,
+			"main goes on\ntask 1 (main/fn@2) failed: Error: nobody joins me\n  at main/fn@2 (t.kkl:2)\n", 0},
+		{"exit in a task ends the program", `main() { task::spawn(fn() { exit(7); }); task::pass(); println("never"); }`, "", 7},
+		{"generator step waits", `
+g(c) { for (local i = 0; i < 3; i++) yield c->recv(); }
+main() {
+    local c = task::chan(5);
+    task::spawn(fn() { for (local i = 0; i < 3; i++) { c->send(i * 10); task::pass(); } });
+    for (local x in g(c)) println(x);
+}`, "0\n10\n20\n", 0},
+		{"many tasks", `
+main() {
+    local ts = [];
+    for (local i = 0; i < 20000; i++) push(ts, task::spawn(fn(x) { task::pass(); return x * 2; }, i));
+    local s = 0;
+    for (local t in ts) s += t->join();
+    println(s);
+}`, "399980000\n", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, code, err := run(t, tt.src, kukel.Options{})
+			if err != nil || out != tt.want || code != tt.code {
+				t.Errorf("got %v, exit %d:\n%q\nwant exit %d:\n%q", err, code, out, tt.code, tt.want)
+			}
+		})
+	}
+}
+
+func TestTaskErrors(t *testing.T) {
+	tests := []struct{ name, src, want string }{
+		{"deadlock of main", `main() { task::chan()->recv(); }`, "DeadlockError: main waits, and there is no other task that could wake it"},
+		{"deadlock of all", `main() { local c = task::chan(); task::spawn(fn() { c->recv(); }); c->recv(); }`, "DeadlockError: all tasks wait, and nothing can wake them (1 besides main)"},
+		{"wait in a sort comparator", `main() { sort([3, 1, 2], fn(a, b) { task::pass(); return a < b; }); }`, "TypeError: cannot wait inside a call from Go"},
+		{"wait in next()", `g() { yield task::chan()->recv(); } main() { g()->next(); }`, "TypeError: cannot wait inside a call from Go"},
+		{"join itself", `main() { task::current()->join(); }`, "ValueError: task 0 (main) cannot join itself"},
+		{"wait outside main", `main() { task::spawn(fn() { task::wait(); })->join(); }`, "ValueError: task::wait: only main can wait for all tasks"},
+		{"spawn a value", `main() { task::spawn(3); }`, "TypeError: task::spawn: argument 1 must be a function, not int"},
+		{"bad capacity", `main() { task::chan(-1); }`, "ValueError: task::chan: the capacity -1 is not from 0 to 2**30"},
+		{"alt of nothing", `main() { task::alt([]); }`, "ValueError: task::alt: no channels and no timeout"},
+		{"alt of a value", `main() { task::alt([1]); }`, "TypeError: task::alt: element 1 of argument 1 must be a task::Chan, not int"},
+		{"negative sleep", `main() { task::sleep(-1); }`, "ValueError: task::sleep: -1 seconds is not a time to sleep"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := run(t, tt.src, kukel.Options{})
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// Options.WaitTasks (kukel run -tasks wait): Run waits for the tasks when
+// main returns; tasks that wait for ever are a DeadlockError.
+func TestWaitTasks(t *testing.T) {
+	src := `main() { task::spawn(fn() { task::sleep(0.01); println("task"); }); println("main"); return 2; }`
+	if out, code, err := run(t, src, kukel.Options{}); err != nil || out != "main\n" || code != 2 {
+		t.Errorf("without: %v, %d, %q", err, code, out)
+	}
+	if out, code, err := run(t, src, kukel.Options{WaitTasks: true}); err != nil || out != "main\ntask\n" || code != 2 {
+		t.Errorf("with: %v, %d, %q", err, code, out)
+	}
+	_, _, err := run(t, `main() { local c = task::chan(); task::spawn(fn() { c->recv(); }); }`, kukel.Options{WaitTasks: true})
+	if err == nil || !strings.Contains(err.Error(), "DeadlockError") {
+		t.Errorf("deadlock: %v", err)
+	}
+}
+
+// Cancelling the interpreter (a context) stops it while it waits for a
+// timer.
+func TestCancelWhileSleeping(t *testing.T) {
+	p, err := kukel.CompileSource("t.kkl", "use task;\nmain() { task::spawn(fn() { task::sleep(100); })->join(); }", kukel.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := kukel.New(p, kukel.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = in.RunContext(ctx)
+	var ke *kukel.Error
+	if !errors.As(err, &ke) || ke.Kind != "CancelledError" || time.Since(start) > 5*time.Second {
+		t.Errorf("got %v after %v", err, time.Since(start))
+	}
+}

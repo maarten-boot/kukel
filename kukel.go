@@ -49,6 +49,7 @@ import (
 	_ "github.com/maarten-boot/kukel/internal/modules/processmod"
 	_ "github.com/maarten-boot/kukel/internal/modules/remod"
 	_ "github.com/maarten-boot/kukel/internal/modules/stringsmod"
+	_ "github.com/maarten-boot/kukel/internal/modules/taskmod"
 	_ "github.com/maarten-boot/kukel/internal/modules/termmod"
 	_ "github.com/maarten-boot/kukel/internal/modules/timemod"
 	_ "github.com/maarten-boot/kukel/internal/modules/tkmod"

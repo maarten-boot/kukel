@@ -1,0 +1,513 @@
+package vm
+
+import (
+	"container/heap"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/maarten-boot/kukel/internal/bytecode"
+	"github.com/maarten-boot/kukel/internal/value"
+)
+
+// Tasks (docs/future.md §16, TODO.md Q121): cooperative green threads in
+// one VM. Each task has a thread of its own (stack, frames, handlers); the
+// VM runs one at a time, on its goroutine, so the tasks share the heap
+// without locks. A task runs until it waits: for a channel, a timer,
+// another task (join) or its turn (yield).
+//
+// Waiting is parking. A Go function that must wait (task::Chan::recv, for
+// example) calls Park, puts the task in its wait list, and returns ErrPark.
+// The VM then leaves the task at the instruction that called the function.
+// When something wakes the task (Wake, with a value or an error), the task
+// runs that instruction again: the function is called again with the same
+// arguments, and Resumed gives it what the wake delivered. Every function
+// that parks must call Resumed first.
+//
+// The main thread (the program's, where Go calls in) is a task too
+// (task 0, "main"). Other tasks run only while it waits or yields, and,
+// with WaitTasks or task::wait(), when it ends. A wait inside a call
+// from Go (a sort comparator, a generator's next(), Env.Call) cannot park,
+// since its Go caller would have to wait too: it is a TypeError.
+
+// ErrPark is what a Go function returns after Park: the task waits.
+var ErrPark = errors.New("the task waits")
+
+type taskState uint8
+
+const (
+	taskReady   taskState = iota // in the run queue
+	taskRunning                  // its thread is vm.th (or it waits for a task it runs, as main does)
+	taskParked                   // waits for a Wake
+	taskDone                     // ended: result or err
+)
+
+// Task is a task: a function running on a thread of its own.
+type Task struct {
+	vm    *VM
+	id    int
+	name  string
+	th    *thread
+	fn    value.Value
+	args  []value.Value
+	state taskState
+
+	started bool          // fn has been called (its frame is on th)
+	result  value.Value   // what fn returned
+	err     *RuntimeError // the exception that ended it (not fatal: those end the program)
+	joined  bool          // join has given result or err to someone
+	joiners []waiter      // tasks waiting in join
+
+	seq      uint64      // counts its waits: a wake for an older one is stale
+	woken    bool        // Wake delivered wakeV/wakeErr; Resumed takes them
+	wakeV    value.Value //
+	wakeErr  error       //
+	cancel   bool        // Cancel asked; its next wait gives a CancelledError
+	waitsAll bool        // main waits in task::wait() for all other tasks
+
+	// Obj is the Kukel object of the task (set by the module task).
+	Obj value.Value
+}
+
+// waiter is a parked task in a wait list, and the wait it parked for.
+type waiter struct {
+	t   *Task
+	seq uint64
+}
+
+// sched is the VM's scheduler: made on first use.
+type sched struct {
+	main   *Task
+	runq   []*Task
+	head   int // runq[head:] is the queue
+	timers timerHeap
+	live   int     // tasks that have not ended, main not counted
+	nextID int     //
+	failed []*Task // ended by an exception nobody joined (reported by End)
+}
+
+type timer struct {
+	at  time.Time
+	t   *Task
+	seq uint64
+	v   value.Value
+}
+
+type timerHeap []timer
+
+func (h timerHeap) Len() int           { return len(h) }
+func (h timerHeap) Less(i, j int) bool { return h[i].at.Before(h[j].at) }
+func (h timerHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *timerHeap) Push(x any)        { *h = append(*h, x.(timer)) }
+func (h *timerHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	old[len(old)-1] = timer{}
+	*h = old[:len(old)-1]
+	return x
+}
+
+// tasks gives the scheduler, making it (and main's task) on first use.
+func (vm *VM) tasks() *sched {
+	if vm.sched == nil {
+		main := &Task{vm: vm, name: "main", th: vm.root, state: taskRunning, started: true}
+		vm.root.task = main
+		vm.sched = &sched{main: main, nextID: 1}
+	}
+	return vm.sched
+}
+
+// CurrentTask gives the running task (main's when no other runs).
+func (vm *VM) CurrentTask() *Task {
+	s := vm.tasks()
+	if vm.th.task != nil {
+		return vm.th.task
+	}
+	return s.main
+}
+
+// Spawn makes a task that will call fn(args...), and puts it in the run
+// queue: it runs when the running task waits or yields.
+func (vm *VM) Spawn(fn value.Value, args []value.Value) *Task {
+	s := vm.tasks()
+	t := &Task{vm: vm, id: s.nextID, name: calleeName(fn), th: newThread(64), fn: fn, args: append([]value.Value(nil), args...)}
+	t.th.task = t
+	s.nextID++
+	s.live++
+	s.push(t)
+	return t
+}
+
+// calleeName names what a task runs, for its name and messages.
+func calleeName(fn value.Value) string {
+	switch fn.Kind() {
+	case value.Function:
+		return fn.Obj().(*bytecode.Function).FuncName
+	case value.Closure:
+		return fn.AsClosure().Fn.(*bytecode.Function).FuncName
+	case value.BoundMethod:
+		return fn.AsBoundMethod().Method.FullName()
+	case value.Builtin:
+		return fn.AsBuiltin().Name
+	}
+	return fn.Kind().String()
+}
+
+// ID is the task's number: 0 for main, then 1, 2, ... in the order made.
+func (t *Task) ID() int { return t.id }
+
+// Name is the name of the function the task runs ("main" for main).
+func (t *Task) Name() string { return t.name }
+
+// Done reports whether the task has ended.
+func (t *Task) Done() bool { return t.state == taskDone }
+
+func (s *sched) push(t *Task) {
+	t.state = taskReady
+	if s.head > 0 && s.head == len(s.runq) {
+		s.runq, s.head = s.runq[:0], 0
+	}
+	s.runq = append(s.runq, t)
+}
+
+// pop gives the next task to run, or nil.
+func (s *sched) pop() *Task {
+	for s.head < len(s.runq) {
+		t := s.runq[s.head]
+		s.runq[s.head] = nil
+		s.head++
+		if t.state == taskReady {
+			return t
+		}
+	}
+	return nil
+}
+
+// canPark reports whether the running task may wait here: only when the
+// Go function was called by an instruction of the task's outermost
+// execution, with no Go function between (see thread.execs).
+func (vm *VM) canPark() error {
+	th := vm.th
+	if th.execs != 1 || th.calls != th.entryCalls {
+		return value.Errorf(value.TypeError, "cannot wait inside a call from Go (a sort comparator, a generator's next(), a callback): only a task's own code can wait")
+	}
+	return nil
+}
+
+// Park makes the running task wait, and gives the number of this wait,
+// for its wait lists and Wake. The Go function then returns ErrPark. A
+// task that was cancelled, or that may not wait here, gets an error
+// instead.
+func (vm *VM) Park() (uint64, error) {
+	t := vm.CurrentTask()
+	if err := vm.canPark(); err != nil {
+		return 0, err
+	}
+	if t.cancel {
+		t.cancel = false
+		return 0, vm.cancelled(t)
+	}
+	t.seq++
+	t.state = taskParked
+	t.woken, t.wakeV, t.wakeErr = false, value.NilValue, nil
+	return t.seq, nil
+}
+
+func (vm *VM) cancelled(t *Task) error {
+	return value.Errorf("CancelledError", "task %d (%s) was cancelled", t.id, t.name)
+}
+
+// Waiting reports whether t still waits in its wait seq (a wait list may
+// hold older ones).
+func (t *Task) Waiting(seq uint64) bool { return t.state == taskParked && t.seq == seq }
+
+// Wake ends wait seq of t, which goes to the back of the run queue; the
+// function it waited in gets v and err from Resumed. It reports false for
+// a stale wait (t no longer waits in it).
+func (vm *VM) Wake(t *Task, seq uint64, v value.Value, err error) bool {
+	if !t.Waiting(seq) {
+		return false
+	}
+	t.woken, t.wakeV, t.wakeErr = true, v, err
+	vm.tasks().push(t)
+	return true
+}
+
+// Resumed gives what woke the running task, if it was woken: true once
+// after each wake, for the Go function that parked (called again).
+func (vm *VM) Resumed() (value.Value, error, bool) {
+	if vm.sched == nil {
+		return value.NilValue, nil, false
+	}
+	t := vm.CurrentTask()
+	if !t.woken {
+		return value.NilValue, nil, false
+	}
+	v, err := t.wakeV, t.wakeErr
+	t.woken, t.wakeV, t.wakeErr = false, value.NilValue, nil
+	return v, err, true
+}
+
+// WakeAt wakes t from wait seq at time at, with v.
+func (vm *VM) WakeAt(t *Task, seq uint64, at time.Time, v value.Value) {
+	heap.Push(&vm.tasks().timers, timer{at: at, t: t, seq: seq, v: v})
+}
+
+// Yield lets the other ready tasks run first: the running task goes to the
+// back of the run queue. A Go function returns its error (ErrPark).
+func (vm *VM) Yield() error {
+	if _, _, ok := vm.Resumed(); ok {
+		return nil
+	}
+	seq, err := vm.Park()
+	if err != nil {
+		return err
+	}
+	vm.Wake(vm.CurrentTask(), seq, value.NilValue, nil)
+	return ErrPark
+}
+
+// Join waits for t to end, and gives its result, or throws the exception
+// that ended it.
+func (vm *VM) Join(t *Task) (value.Value, error) {
+	if _, err, ok := vm.Resumed(); ok && err != nil {
+		return value.NilValue, err // cancelled while waiting
+	}
+	cur := vm.CurrentTask()
+	if t == cur {
+		return value.NilValue, value.Errorf(value.ValueError, "task %d (%s) cannot join itself", t.id, t.name)
+	}
+	if t.state == taskDone {
+		t.joined = true
+		if t.err != nil {
+			return value.NilValue, t.err
+		}
+		return t.result, nil
+	}
+	seq, err := vm.Park()
+	if err != nil {
+		return value.NilValue, err
+	}
+	t.joiners = append(t.joiners, waiter{cur, seq})
+	return value.NilValue, ErrPark
+}
+
+// Cancel cancels t: a CancelledError in t at its next wait (at once if it
+// waits now). A task that has not started ends without running.
+func (vm *VM) Cancel(t *Task) {
+	switch {
+	case t.state == taskDone:
+	case t.state == taskParked:
+		vm.Wake(t, t.seq, value.NilValue, vm.cancelled(t))
+	case !t.started && t != vm.tasks().main:
+		vm.finish(t, value.NilValue, vm.wrap(vm.cancelled(t)).(*RuntimeError))
+	default:
+		t.cancel = true
+	}
+}
+
+// WaitAll waits (in main) until all other tasks have ended.
+func (vm *VM) WaitAll() error {
+	if _, err, ok := vm.Resumed(); ok {
+		return err
+	}
+	s := vm.tasks()
+	cur := vm.CurrentTask()
+	if cur != s.main {
+		return value.Errorf(value.ValueError, "task::wait: only main can wait for all tasks (task %d (%s) is not main)", cur.id, cur.name)
+	}
+	if s.live == 0 {
+		return nil
+	}
+	if _, err := vm.Park(); err != nil {
+		return err
+	}
+	cur.waitsAll = true
+	return ErrPark
+}
+
+// finish ends t with result or err, and wakes the tasks that wait for it.
+func (vm *VM) finish(t *Task, result value.Value, err *RuntimeError) {
+	s := vm.tasks()
+	t.state, t.result, t.err = taskDone, result, err
+	t.th, t.fn, t.args = nil, value.NilValue, nil
+	s.live--
+	for _, w := range t.joiners {
+		vm.Wake(w.t, w.seq, value.NilValue, nil)
+	}
+	t.joiners = nil
+	if err != nil && !t.joined {
+		s.failed = append(s.failed, t)
+	}
+	if s.live == 0 && s.main.waitsAll {
+		s.main.waitsAll = false
+		vm.Wake(s.main, s.main.seq, value.NilValue, nil)
+	}
+}
+
+// runTask runs t until it waits or ends. A fatal error ends the program:
+// it is returned.
+func (vm *VM) runTask(t *Task) error {
+	prev := vm.th
+	vm.th = t.th
+	t.state = taskRunning
+	defer func() { vm.th = prev }()
+	var r value.Value
+	var err error
+	if !t.started {
+		th := t.th
+		th.sp = 0
+		vm.ensure(len(t.args) + 1)
+		th.stack[0] = t.fn
+		th.sp = 1 + copy(th.stack[1:], t.args)
+		th.execs, th.entryCalls = 1, th.calls // a Go function it calls directly may wait (task::spawn(task::sleep, 1))
+		err = vm.callValue(len(t.args))
+		th.execs = 0
+		switch {
+		case err == ErrPark:
+			return nil // not started: it calls fn again
+		case err != nil:
+			err = vm.wrap(err)
+		case len(th.frames) == 0: // a Go function: done
+			r = th.stack[th.sp-1]
+		default:
+			t.started = true
+			r, err = vm.execute(0)
+		}
+	} else {
+		r, err = vm.execute(0)
+	}
+	if err == ErrPark {
+		return nil
+	}
+	if err != nil {
+		re := err.(*RuntimeError)
+		if re.Fatal {
+			return re
+		}
+		vm.finish(t, value.NilValue, re)
+		return nil
+	}
+	vm.finish(t, r, nil)
+	return nil
+}
+
+// schedule runs the other tasks while main waits, until main is woken (its
+// turn comes). When nothing can run and no timer is set, nothing could
+// wake main: a DeadlockError in main.
+func (vm *VM) schedule() error {
+	s := vm.tasks()
+	main := s.main
+	for {
+		t := s.pop()
+		if t == main {
+			main.state = taskRunning
+			return nil
+		}
+		if t != nil {
+			if err := vm.runTask(t); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(s.timers) > 0 {
+			if err := vm.sleepUntilTimer(); err != nil {
+				return err
+			}
+			continue
+		}
+		if main.state == taskParked {
+			vm.Wake(main, main.seq, value.NilValue, vm.deadlock())
+			continue
+		}
+		return nil // (main is not waiting: nothing to do)
+	}
+}
+
+func (vm *VM) deadlock() error {
+	s := vm.tasks()
+	if s.live == 0 {
+		return value.Errorf("DeadlockError", "main waits, and there is no other task that could wake it")
+	}
+	return value.Errorf("DeadlockError", "all tasks wait, and nothing can wake them (%d besides main)", s.live)
+}
+
+// sleepUntilTimer waits for the first timer and wakes the tasks whose time
+// has come. Cancelling the VM stops the wait.
+func (vm *VM) sleepUntilTimer() error {
+	s := vm.tasks()
+	if d := time.Until(s.timers[0].at); d > 0 {
+		vm.flush()
+		w := time.NewTimer(d)
+		select {
+		case <-w.C:
+		case <-vm.Done():
+			w.Stop()
+			return vm.Err()
+		}
+	}
+	now := time.Now()
+	for len(s.timers) > 0 && !s.timers[0].at.After(now) {
+		tm := heap.Pop(&s.timers).(timer)
+		vm.Wake(tm.t, tm.seq, tm.v, nil)
+	}
+	return nil
+}
+
+// flush writes out buffered output before the VM waits, as the waits of
+// modules do (native.Flush).
+func (vm *VM) flush() {
+	for _, w := range []io.Writer{vm.stdout, vm.stderr} {
+		if f, ok := w.(interface{ Flush() error }); ok {
+			f.Flush()
+		}
+	}
+}
+
+// RunTasks runs the tasks until all have ended (with WaitTasks, when main
+// returns). Tasks that wait for ever give a DeadlockError.
+func (vm *VM) RunTasks() error {
+	if vm.sched == nil {
+		return nil
+	}
+	s := vm.sched
+	prev := vm.th
+	vm.th = vm.root
+	defer func() { vm.th = prev }()
+	for s.live > 0 {
+		t := s.pop()
+		if t != nil {
+			if err := vm.runTask(t); err != nil {
+				return err
+			}
+			continue
+		}
+		if len(s.timers) > 0 {
+			if err := vm.sleepUntilTimer(); err != nil {
+				return err
+			}
+			continue
+		}
+		return vm.wrap(vm.deadlock())
+	}
+	return nil
+}
+
+// reportFailed writes the exceptions that ended tasks nobody joined to w,
+// once each.
+func (vm *VM) reportFailed(w io.Writer) {
+	if vm.sched == nil {
+		return
+	}
+	for _, t := range vm.sched.failed {
+		if !t.joined {
+			t.joined = true
+			fmt.Fprintf(w, "task %d (%s) failed: %s\n", t.id, t.name, t.err.Error())
+		}
+	}
+	vm.sched.failed = nil
+}
+
+// VM is the interpreter the task belongs to.
+func (t *Task) VM() *VM { return t.vm }

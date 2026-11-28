@@ -36,6 +36,9 @@ The modules that reach beyond `native` and `value`:
 
 - `workermod` uses the compiler, the loader and the VM (a worker is a new VM
   of the same program);
+- `taskmod` uses the VM: the scheduler is `internal/vm/task.go` (`Spawn`,
+  `Park`, `Wake`, `Resumed`, `WakeAt`, `Join`, `Cancel`, `WaitAll`), the
+  module holds the channels;
 - `dbmod` uses `timemod` and `uuidmod`; `fsmod` uses `timemod`; `p9mod` uses
   `eventsmod`, `fsmod` and `timemod`; `zmqmod` and `netmod` use `eventsmod`;
 - `tkmod` uses only `native`, but owns the process's main thread and joins
@@ -52,7 +55,7 @@ places, not a full review.
 | a module | its reference.md section and `tests/run/native_*`; the modules that import it (`timemod`: db, fs, net, p9, toml; `eventsmod`: net, zmq, p9, worker, tk; `fsmod`: p9) |
 | `native` | look at every module for the convention that changed (section 3) |
 | `value` or `builtins` | the VM; reference.md §3 and §10; look at the modules that build or read the changed kind of value |
-| `vm` | the debugger and the profiler (the hooks), `workermod`, the Go API; vm.md §4; speed (section 3) |
+| `vm` | the debugger and the profiler (the hooks), `workermod`, `taskmod`, the Go API; vm.md §4; speed (section 3) |
 | `bytecode` | the compiler and the VM; vm.md §3, §5, §7, §8; the debugger (`Debuggable`, BREAK); old `.kkc` files still load or are refused clearly |
 | `compiler` or `loader` | the VM; the debugger (`Locals`, line tables); `workermod` (`startfile`); vm.md §6 |
 | `lexer`, `parser` or `ast` | the compiler; `kukel fmt`; the debugger's expressions (`parser.ParseExpr`); the REPL; `syntax.ebnf` and `syntax.lark`; the VS Code grammar |

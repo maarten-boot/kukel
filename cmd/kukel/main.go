@@ -36,6 +36,7 @@ import (
 	"github.com/maarten-boot/kukel/internal/modules/processmod"
 	_ "github.com/maarten-boot/kukel/internal/modules/remod"
 	_ "github.com/maarten-boot/kukel/internal/modules/stringsmod"
+	_ "github.com/maarten-boot/kukel/internal/modules/taskmod"
 	_ "github.com/maarten-boot/kukel/internal/modules/termmod"
 	_ "github.com/maarten-boot/kukel/internal/modules/timemod"
 	_ "github.com/maarten-boot/kukel/internal/modules/tkmod"
@@ -54,7 +55,10 @@ import (
 const usage = `usage: kukel <command> [arguments]
 
 commands:
-  run a.kkl b.kkl [-- args]       compile in memory and run
+  run [-tasks wait|end] a.kkl b.kkl [-- args]
+                                  compile in memory and run; -tasks wait:
+                                  when main returns, wait for the tasks
+                                  (module task) to end (default: end them)
   a.kkl [args] | prog.kkc [args]  the same as run a.kkl -- args (exec for
                                   .kkc): for scripts that start with
                                   #!/usr/bin/env kukel
@@ -63,7 +67,8 @@ commands:
   build -module [-o m.kkc] m.kkl  compile module m on its own, for programs
                                   that use it ('use m;' finds m.kkc when
                                   there is no m.kkl)
-  exec prog.kkc [--] [args]       run a bytecode file
+  exec [-tasks wait|end] prog.kkc [--] [args]
+                                  run a bytecode file
   repl [a.kkl ...]                read declarations and statements and run
                                   them as they come (after the declarations
                                   of the files, if given)
@@ -122,6 +127,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		compiler.Fuse = false
 		defer func() { compiler.Fuse = true }()
 		args = args[1:]
+	}
+	// run and exec -tasks wait|end: whether the program waits for its tasks
+	// when main returns (vm.WaitTasks; docs/future.md §16.5).
+	if (cmd == "run" || cmd == "exec") && len(args) > 0 && args[0] == "-tasks" {
+		if len(args) < 2 || args[1] != "wait" && args[1] != "end" {
+			fmt.Fprintf(stderr, "kukel %s: -tasks is wait or end\nusage: kukel %s [-tasks wait|end] ...\n", cmd, cmd)
+			return 2
+		}
+		waitTasks = args[1] == "wait"
+		defer func() { waitTasks = false }()
+		args = args[2:]
 	}
 	switch cmd {
 	case "help", "-h", "-help", "--help":
@@ -263,6 +279,9 @@ func badFiles(cmd string, files []string, usage string, stderr io.Writer) bool {
 	return false
 }
 
+// waitTasks is -tasks wait of run and exec.
+var waitTasks bool
+
 // runProgram runs a compiled program, whose file is name (for program()),
 // and returns its exit code.
 // Output that cannot be written to the end (a full disk) is reported, with
@@ -275,6 +294,7 @@ func runProgram(prog *bytecode.Program, name string, progArgs []string, stdin io
 		return 1
 	}
 	machine.SetStderr(stderr)
+	machine.WaitTasks = waitTasks
 	native.SetProgram(machine, name)
 	if in, ok := stdin.(*os.File); ok {
 		if outFile, ok := stdout.(*os.File); ok {

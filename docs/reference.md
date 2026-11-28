@@ -34,7 +34,7 @@ hello, Kukel
 8. [Classes and objects](#8-classes-and-objects)
 9. [Exceptions](#9-exceptions)
 10. [Built-in functions](#10-built-in-functions)
-11. [Modules written in Go](#11-modules-written-in-go): db, encoding, events, fs, json, net, os, p9, process, re, strings, term, time, tk (with the build tag tk), toml, utf8, uuid, worker, zmq
+11. [Modules written in Go](#11-modules-written-in-go): db, encoding, events, fs, json, net, os, p9, process, re, strings, task, term, time, tk (with the build tag tk), toml, utf8, uuid, worker, zmq
 12. [Modules written in Kukel](#12-modules-written-in-kukel): iter, logging, mail, proc
 
 ---
@@ -43,12 +43,12 @@ hello, Kukel
 
 | Command | What it does |
 |---|---|
-| `kukel run a.kkl b.kkl [-- args]` | Compile the files as one program and run it; the arguments after `--` go to `main` |
+| `kukel run [-tasks wait\|end] a.kkl b.kkl [-- args]` | Compile the files as one program and run it; the arguments after `--` go to `main`. `-tasks wait`: when `main` returns, the program waits until its tasks ([task](#task)) have ended; `end` (the default) ends them with `main` |
 | `kukel a.kkl [args]`, `kukel prog.kkc [args]` | The same as `kukel run a.kkl -- args` (`kukel exec` for a `.kkc` file): every argument after the file goes to `main`, also a `--`. So a script whose first line is `#!/usr/bin/env kukel` runs as a command (`./script a b`); a file whose name ends in `.kkl` or `.kkc`, or that is a regular file, is taken for this, a command name first |
 | `kukel check a.kkl ...` | Compile only and report the errors; prints nothing when the program is fine |
 | `kukel build [-o prog.kkc] a.kkl ...` | Compile to a bytecode file (default name: the first file with `.kkc`). `-o` naming a `.kkl` file or one of the source files is a usage error |
 | `kukel build -module [-o m.kkc] m.kkl` | Compile module `m` on its own into `m.kkc`, which programs can use instead of `m.kkl` (see [Modules](#modules)). The file name must be the module's name (`util.kkl`, not `my-util.kkl`); a file with a NUL byte is refused. `-o` and `-module` (also `--module`) may come anywhere among the arguments |
-| `kukel exec prog.kkc [--] [args]` | Run a bytecode file (a first `--` is skipped). A module compiled on its own is not a program: `exec` and `disasm` refuse it |
+| `kukel exec [-tasks wait\|end] prog.kkc [--] [args]` | Run a bytecode file (a first `--` is skipped; `-tasks` as for `run`). A module compiled on its own is not a program: `exec` and `disasm` refuse it |
 | `kukel disasm prog.kkc` or `kukel disasm a.kkl ...` | Show the bytecode in readable form |
 | `kukel run -nofuse ...`, `kukel build -nofuse ...`, `kukel disasm -nofuse ...` | Compile without the instructions that do the work of several (`-nofuse` comes first), to compare; see [docs/vm.md](vm.md) |
 | `kukel repl [a.kkl ...]` | Read declarations and statements and run them as they come (see [The REPL](#the-repl)); with files, their declarations come first (`main` is not called) |
@@ -2548,6 +2548,92 @@ it appends to `s` in place when nothing else was added after `s`.)
 | `b->reset()` | Empties the builder; gives `b`, as `add` does |
 
 A builder prints as `strings::Builder(6 bytes)`.
+
+### task
+
+Tasks are functions that run at the same time in one interpreter, taking
+turns: a task runs until it waits (for a channel, `task::sleep`, another
+task's end, or its turn after `task::pass()`), and then the next task that
+is ready runs, in the order they became ready. They share the program's
+globals and objects; since only one runs at a time, and only gives way
+where it waits, the code between two waits is never interrupted by another
+task. (For work on several processor cores, use [workers](#worker).)
+
+```
+use task;
+
+producer(ch, n) {
+    for (local i = 1; i <= n; i++) {
+        ch->send(i * i);
+    }
+    ch->close();
+    return "sent " + str(n);
+}
+
+main() {
+    local ch = task::chan();
+    local t = task::spawn(producer, ch, 3);
+
+    for (local v in ch) {
+        println(v);
+    }
+    println(t->join());
+}
+```
+
+```
+$ kukel run producer.kkl
+1
+4
+9
+sent 3
+```
+
+The program's `main` is a task too, number 0. The
+other tasks run only while `main` waits, or after `main` has returned when
+the program waits for them: `return task::wait();` (or `return
+task::wait(code);`) in `main`, or `kukel run -tasks wait`. Without that,
+the program ends when `main` returns, and the tasks still running end with
+it.
+
+A wait is possible in the code of a task (and of `main`), and in the step
+of a generator that a `for` loop runs, but not inside a function that Go
+code called: a `sort` comparator, a generator's `next()`, an event
+handler; there it is a `TypeError`. When every task waits and nothing
+(no timer) can wake them, the waiting `main` gets a `DeadlockError`.
+
+| Function | Description |
+|---|---|
+| `task::spawn(f, args...)` | A new task that runs `f(args...)` (a function, function literal, bound method or built-in); it runs when the running task waits. Gives a `task::Task` |
+| `task::current()` | The running task |
+| `task::pass()` | Lets the other ready tasks run first; the running task goes on after them (`yield` is a keyword) |
+| `task::sleep(seconds)` | The running task waits that long; the others run meanwhile (0: as `pass()`). A negative or `nan` time is a `ValueError` |
+| `task::chan([capacity])` | A new channel (`task::Chan`) that holds at most `capacity` values (0 to 2<sup>30</sup>; 0 if not given: a `send` waits until a task receives the value) |
+| `task::alt(chans [, timeout])` | Waits for the first value of any channel of the vector `chans`, and gives `[index, value]` (index from 0); a closed channel gives `[index, nil]` at once. With a `timeout` in seconds (`nil`: none), `[nil, nil]` when nothing came by then; 0 only looks |
+| `task::wait([code])` | In `main`: waits until all other tasks have ended, then gives `code` (`nil` if not given), so that `return task::wait(code);` ends the program with that exit code. In another task a `ValueError` |
+
+| Member function | Description |
+|---|---|
+| `t->join()` | Waits until task `t` ends, and gives what its function returned; a task that ended with an exception throws that exception (the same `Error` object, with its trace) to each that joins it. A task cannot join itself (`ValueError`) |
+| `t->cancel()` | Cancels `t`: its next wait (or the one it is in) throws a `CancelledError`, which it may catch (its `finally` blocks run). A task that has not started ends without running; one that has ended stays as it is |
+| `t->done()` | Whether `t` has ended |
+| `t->id()` | Its number: 0 for `main`, then 1, 2, ... in the order the tasks were made |
+| `t->name()` | The name of the function it runs (`main` for `main`) |
+| `c->send(v)` | Sends `v`: to a task waiting in `recv`, else into the channel if it has room, else waits until a task takes it. A `ValueError` on a closed channel (also for a sender waiting when it closes) |
+| `c->recv()` | The next value; waits for one. `nil` once the channel is closed and empty |
+| `c->close()` | No more values: the tasks waiting in `recv` get `nil`, and those waiting in `send` a `ValueError`. Values already in the channel can still be received. Closing again does nothing |
+| `c->closed()` | Whether the channel is closed |
+| `c->len()`, `c->cap()` | How many values it holds, and how many it can hold |
+| `c->iter()` | A generator of the values until the channel is closed and empty, for `for (local v in c)` |
+
+An exception that ends a task nobody joins is written to standard error
+when the program ends (`task 2 (worker) failed: ValueError: ...`); it does
+not end the program. `exit(code)`, the step limit and cancellation end
+the whole program, whichever task they happen in.
+
+A task prints as `task::Task(1 producer)`, a channel as `task::Chan(2/10)`
+(values held, capacity). Tasks and channels belong to the interpreter that
+made them: a worker cannot use them (`TypeError`).
 
 ### term
 

@@ -2673,7 +2673,8 @@ small addition to that module made in the same step (15.8).
 VM; cooperative tasks; a module `task` first; an option for what happens
 when `main` returns. The register VM is a later, separate step. The open
 questions of 16.8 were all answered as proposed the same day. Step 1
-of 16.4 built (2026-11-28).*
+of 16.4 built (2026-11-28); step 2 left out (see *As built, step 2*);
+step 3 built (2026-11-28).*
 
 *As built, step 1*: the value stack, `sp`, the frames, the try handlers
 and the generators of for-each loops (with `loopClosing`) are a `thread`
@@ -2681,6 +2682,38 @@ and the generators of for-each loops (with `loopClosing`) are a `thread`
 `run` reads it into a local: `vm.th.` in each place made the function too
 big for Go to inline `bytecode.ReadU16` (30-50% slower); docs/checks.md
 now checks that. `genResult` and `genSP` stay in the VM until step 2.
+
+*As built, step 2*: not built, by the user's choice (2026-11-28).
+Measured first: on 10^6 generator steps of a `for` loop, copying the
+frame in and out (`enterGenerator`, `suspend`) takes about 18% of the time
+(70 ms against 14 ms for a plain loop). A thread per generator would save
+the copy but add a switch, perhaps 10-15% net on code that is mostly
+generator steps, and it touches what assumes one stack: `run`'s check of
+`stopDepth` against the frame count (a `for` loop runs the generator's
+step in its own dispatch loop), traces, the debugger (`Frames`, `Vars`,
+`SetVar`), the profiler's samples, the limit of nested calls, and an
+exception that leaves the generator's thread. Tasks do not need it: a
+generator in a task copies its frame onto that task's stack, as before.
+
+*As built, step 3*: as 16.3 and 16.4, with these changes. (1)
+`task::yield()` cannot be written (`yield` is a keyword): it is
+`task::pass()`. (2) `alt`'s timeout is a second argument
+(`task::alt(chans, 0.5)`; a Go function has no named parameters). (3) A
+task waits by *parking*: the Go function calls `Park`, returns `ErrPark`,
+and when the task is woken its call instruction runs again, the function
+getting what woke it from `Resumed` (vm.md §4.15). Steps 4 and 6 are partly
+in: `task::sleep` waits on the scheduler's timers, and a channel's `iter`
+(a generator written in Go) may wait in a `for` loop; the other waiting Go
+functions (`time::sleep`, `readline`, the network) still block the whole
+interpreter. (4) `return task::wait(code);` is a plain function call:
+`task::wait` waits in main until all other tasks have ended, then gives
+`code`, so no special return value is needed (F-80). `kukel run -tasks
+wait|end` and `exec`, and `Options.WaitTasks` of the Go API, give the
+default (F-80). (5) An exception that ends a task nobody joined is written
+to standard error by `VM.End` (F-81). (6) A task cancelled before it
+started ends without running; `cancel` of a running task takes effect at
+its next wait. (7) Tested in `internal/modules/taskmod/task_test.go`; the
+example in reference.md §11 is run by its tests.
 
 ### 16.1 Background
 

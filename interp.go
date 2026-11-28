@@ -32,6 +32,12 @@ type Options struct {
 	// program starts get the same limit for their whole run.
 	StepLimit int
 
+	// WaitTasks makes Run wait, when main returns, until the tasks the
+	// program made (module task) have ended; without it they end with
+	// main, unless main waits for them (return task::wait();). Tasks that
+	// wait for ever make Run fail with a DeadlockError.
+	WaitTasks bool
+
 	// Profile, if not nil, profiles the calls of the interpreter from Go
 	// (each outermost Run, Call, ...: the time between them does not
 	// count), and the workers they start.
@@ -74,6 +80,7 @@ func New(p *Program, opts Options) (*Interp, error) {
 	m.SetStderr(stderr)
 	native.SetProgram(m, opts.Program)
 	m.StepLimit = opts.StepLimit
+	m.WaitTasks = opts.WaitTasks
 	in := &Interp{vm: m, life: m.Cancellable(), profile: opts.Profile}
 	if in.profile != nil {
 		in.profileName = in.profile.use(p)

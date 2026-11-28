@@ -145,6 +145,14 @@ type VM struct {
 	genClass  *value.ClassObj // the prelude's Generator class (nil without one)
 	genResult value.Value     // what run returns with errGenReturn, and the stack depth then
 	genSP     int
+
+	root  *thread // the main thread: where Go calls in
+	sched *sched  // the tasks (task.go); nil until a task is made or waits
+
+	// WaitTasks makes Run wait, when main returns, until all tasks have
+	// ended (kukel run -tasks wait); without it they are dropped, unless
+	// main waits for them (task::wait()).
+	WaitTasks bool
 }
 
 // Builtins resolves built-in functions by name.
@@ -171,6 +179,7 @@ func NewWith(prog *bytecode.Program, builtins Builtins, config *native.Config, s
 		started:  time.Now(),
 		stderr:   os.Stderr,
 	}
+	vm.root = vm.th
 	if err := vm.link(0, 0); err != nil {
 		return nil, err
 	}
@@ -386,20 +395,25 @@ func (vm *VM) Run(args []string) (int, error) {
 
 // Start runs the global initializers, then calls fn(args...) and gives its
 // result. With fn nil it calls main, with args[0] as its parameter if main
-// has one. exit(code) gives a *RuntimeError with Exit set.
+// has one, and then, with WaitTasks, waits for the tasks to end. exit(code) gives a *RuntimeError with Exit set.
 func (vm *VM) Start(fn value.Value, args []value.Value) (value.Value, error) {
 	if err := vm.Init(); err != nil {
 		return value.NilValue, err
 	}
-	if fn.IsNil() {
-		fn = vm.globals[vm.prog.Main]
-		if f, ok := fn.Obj().(*bytecode.Function); !ok || f.ParamSlots() == 0 {
-			args = nil
-		} else if len(args) > 1 {
-			args = args[:1]
-		}
+	if !fn.IsNil() {
+		return vm.call(fn, args)
 	}
-	return vm.call(fn, args)
+	fn = vm.globals[vm.prog.Main]
+	if f, ok := fn.Obj().(*bytecode.Function); !ok || f.ParamSlots() == 0 {
+		args = nil
+	} else if len(args) > 1 {
+		args = args[:1]
+	}
+	r, err := vm.call(fn, args)
+	if err == nil && vm.WaitTasks {
+		err = vm.RunTasks() // main returned: the tasks end first
+	}
+	return r, err
 }
 
 // Init runs the global initializers, the first time only. If they throw an
@@ -425,6 +439,7 @@ func (vm *VM) Init() error {
 // first failure. The command calls it when the program ends, a worker when
 // it ends, and the Go API's Close.
 func (vm *VM) End() error {
+	vm.reportFailed(vm.stderr)
 	var first error
 	for _, v := range vm.locals {
 		if e, ok := v.(interface{ End() error }); ok {
@@ -649,6 +664,9 @@ func (s *sharedWriter) close() {
 // call calls fn with args from Go and runs it to completion. An exception
 // that is not caught inside the call is returned as a *RuntimeError.
 func (vm *VM) call(fn value.Value, args []value.Value) (value.Value, error) {
+	th := vm.th
+	th.calls++
+	defer func() { th.calls-- }()
 	sp0 := vm.th.sp
 	vm.ensure(len(args) + 1)
 	vm.th.stack[vm.th.sp] = fn
@@ -1185,7 +1203,7 @@ func (vm *VM) trace() []TraceEntry {
 // exception: a runtime error becomes an Error object with message, kind and
 // trace. An exception thrown inside a call made by a built-in passes through.
 func (vm *VM) wrap(err error) error {
-	if err == errGenReturn || err == errGenStep {
+	if err == errGenReturn || err == errGenStep || err == ErrPark {
 		return err
 	}
 	if re, ok := err.(*RuntimeError); ok {
@@ -1265,6 +1283,12 @@ func (vm *VM) throwValue(v value.Value) *RuntimeError {
 // frames are dropped and the exception is returned.
 func (vm *VM) execute(stopDepth int) (value.Value, error) {
 	vm.watched = vm.StepLimit > 0 || vm.cancel != nil || vm.prof != nil
+	th := vm.th
+	if th.execs == 0 {
+		th.entryCalls = th.calls
+	}
+	th.execs++
+	defer func() { th.execs-- }()
 	for {
 		r, err := vm.run(stopDepth)
 		if err == errGenStep {
@@ -1274,6 +1298,14 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 		}
 		if err == nil {
 			return r, nil
+		}
+		if err == ErrPark { // the task waits (task.go), at the instruction that called the Go function
+			if th != vm.root {
+				return value.NilValue, ErrPark // to runTask
+			}
+			if err = vm.schedule(); err == nil {
+				continue // main's turn: the instruction runs again
+			}
 		}
 		if err == errGenReturn { // YIELD, or GENERATOR in the first frame (genOp)
 			r, vm.genResult = vm.genResult, value.NilValue

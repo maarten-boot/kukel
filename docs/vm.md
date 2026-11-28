@@ -620,6 +620,36 @@ the handler records cost another 10% (the garbage collector's write
 barriers at every `TRY_PUSH`): handlers of loops keep the index of their
 generator in a list of the VM instead.
 
+### 4.15 Tasks
+
+Module `task` (reference.md §11, docs/future.md §16) runs functions as
+**tasks** in one VM, taking turns: each task has a thread of its own
+(stack, frames, handlers; section 4.1), and the VM runs one at a time
+(`internal/vm/task.go`). The program's main thread is task 0.
+
+A task gives way only where it waits. A Go function that must wait (a
+channel's `recv`, `task::sleep`, `join`) calls `Park`, puts the task in
+its wait list, and returns `ErrPark`. The VM leaves the task at the call
+instruction, with the stack as before it (as for an exception, `fail`), and
+runs the next ready task. When the task is woken (`Wake`, with a value or
+an exception), it runs that call instruction again: the Go function is
+called again with the same arguments, and `Resumed` gives it what the wake
+delivered. So no instruction needs to know about waiting, and a wait in a
+`for` loop over a generator written in Go (a channel's `iter`) works the
+same way through `ITER_NEXT`.
+
+A wait is possible only from the instructions of a thread's outermost
+execution (`thread.execs` is 1, and no call from Go into Kukel is between:
+`thread.calls`): a Go function that called Kukel code (`sort`, a
+generator's `next()`) would have to wait too. There it is a `TypeError`.
+
+The scheduler runs inside the main thread's outermost `execute`: when main
+parks, `execute` runs the other tasks (`runTask`, each in an `execute` of
+its own thread that returns at its next park) until main is woken, then
+runs main's call instruction again. With no ready task, it waits for the
+first timer; with none, main gets a `DeadlockError`. A fatal exception in
+a task (exit, the step limit, cancellation) ends main too.
+
 ## 5. Instruction set
 
 An instruction is a one-byte opcode followed by its operands, all

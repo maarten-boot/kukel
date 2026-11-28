@@ -455,7 +455,10 @@ func (vm *VM) resume(g *generator, closing bool, sent value.Value) (value.Value,
 		}
 		g.state = genRunning
 		v, ok, err := g.next()
-		if g.state = genReady; err != nil || !ok {
+		if g.state = genReady; err == ErrPark {
+			return value.NilValue, false, err // the task waits; ITER_NEXT runs again (task.go)
+		}
+		if err != nil || !ok {
 			g.state = genDone
 		}
 		return v, ok && err == nil, err

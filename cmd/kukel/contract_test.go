@@ -552,6 +552,8 @@ var working = map[string]string{
 	"p9::Client":       `local s = p9::serve(new p9::Tree(), "tcp://127.0.0.1:0"); local r = p9::dial(s->endpoint());`,
 	"re::Regexp":       `local r = new re::Regexp("a+");`,
 	"strings::Builder": `local r = new strings::Builder("x");`,
+	"task::Chan":       `local r = task::chan(1);`,
+	"task::Task":       `local r = task::current();`,
 	"time::Time":       `local r = time::now();`,
 	"worker::Worker":   `local r = worker::start(idle);`,
 	"zmq::Socket":      `local r = new zmq::Socket("PAIR");`,
