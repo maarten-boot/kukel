@@ -36,8 +36,8 @@ func TestGeneratorFatalLeavesNothing(t *testing.T) {
 		if _, err := m.Run(nil); err == nil || !strings.Contains(err.Error(), "StepLimitError") {
 			t.Fatalf("got %v, want a StepLimitError", err)
 		}
-		if len(m.handlers) != 0 || len(m.frames) != 0 || len(m.loops) != 0 {
-			t.Errorf("left: %d handlers, %d frames, %d loop generators", len(m.handlers), len(m.frames), len(m.loops))
+		if len(m.th.handlers) != 0 || len(m.th.frames) != 0 || len(m.th.loops) != 0 {
+			t.Errorf("left: %d handlers, %d frames, %d loop generators", len(m.th.handlers), len(m.th.frames), len(m.th.loops))
 		}
 	}
 }

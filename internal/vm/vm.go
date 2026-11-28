@@ -88,7 +88,7 @@ type handler struct {
 
 	// A for-each loop over a generator (ITER_INIT): an exception that
 	// leaves the loop closes the generator and goes on. loop is 1 + the
-	// generator's index in VM.loops (no pointer here: TRY_PUSH appends
+	// generator's index in thread.loops (no pointer here: TRY_PUSH appends
 	// handlers without the GC's write barriers).
 	loop int32
 }
@@ -98,9 +98,8 @@ type VM struct {
 	prog       *bytecode.Program
 	globals    []value.Value
 	classes    []*value.ClassObj
-	caches     [][]icEntry // inline caches per function (index: Function.Index)
-	initCache  []icEntry   // the init function's
-	handlers   []handler
+	caches     [][]icEntry     // inline caches per function (index: Function.Index)
+	initCache  []icEntry       // the init function's
 	errorClass *value.ClassObj // the prelude's Error class
 
 	// StepLimit, when positive, stops the program with a fatal error after
@@ -109,9 +108,7 @@ type VM struct {
 	// (the kukel package resets the count for every call from Go).
 	StepLimit int
 	steps     int
-	stack     []value.Value
-	sp        int // first free stack entry
-	frames    []frame
+	th        *thread // the running thread: stack, frames, handlers
 	stdout    io.Writer
 	stdin     *bufio.Reader
 	rand      *rand.Rand
@@ -144,12 +141,10 @@ type VM struct {
 	// profiling), so that it returns at once with one test when not (it
 	// runs at every backward jump). Set by execute, Cancellable,
 	// ShareCanceller and StartProfile.
-	watched     bool
-	genClass    *value.ClassObj // the prelude's Generator class (nil without one)
-	genResult   value.Value     // what run returns with errGenReturn, and the stack depth then
-	genSP       int
-	loops       []*generator // the generators of the handlers of for-each loops (handler.loop)
-	loopClosing int          // catch is closing the generators of loops an exception leaves
+	watched   bool
+	genClass  *value.ClassObj // the prelude's Generator class (nil without one)
+	genResult value.Value     // what run returns with errGenReturn, and the stack depth then
+	genSP     int
 }
 
 // Builtins resolves built-in functions by name.
@@ -169,7 +164,7 @@ func NewWith(prog *bytecode.Program, builtins Builtins, config *native.Config, s
 		builtins: builtins,
 		prog:     prog,
 		globals:  make([]value.Value, len(prog.Globals)),
-		stack:    make([]value.Value, 1024),
+		th:       newThread(1024),
 		stdout:   stdout,
 		stdin:    bufio.NewReader(stdin),
 		rand:     rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
@@ -654,49 +649,49 @@ func (s *sharedWriter) close() {
 // call calls fn with args from Go and runs it to completion. An exception
 // that is not caught inside the call is returned as a *RuntimeError.
 func (vm *VM) call(fn value.Value, args []value.Value) (value.Value, error) {
-	sp0 := vm.sp
+	sp0 := vm.th.sp
 	vm.ensure(len(args) + 1)
-	vm.stack[vm.sp] = fn
-	vm.sp++
+	vm.th.stack[vm.th.sp] = fn
+	vm.th.sp++
 	for _, a := range args {
-		vm.stack[vm.sp] = a
-		vm.sp++
+		vm.th.stack[vm.th.sp] = a
+		vm.th.sp++
 	}
-	depth := len(vm.frames)
+	depth := len(vm.th.frames)
 	if err := vm.callValue(len(args)); err != nil {
-		vm.sp = sp0
+		vm.th.sp = sp0
 		return value.NilValue, vm.wrap(err)
 	}
-	if len(vm.frames) == depth { // a built-in: already done
-		vm.sp--
-		return vm.stack[vm.sp], nil
+	if len(vm.th.frames) == depth { // a built-in: already done
+		vm.th.sp--
+		return vm.th.stack[vm.th.sp], nil
 	}
 	r, err := vm.execute(depth)
 	if err != nil {
-		vm.sp = sp0
+		vm.th.sp = sp0
 	}
 	return r, err
 }
 
 // ensure makes room for n more values on the stack.
 func (vm *VM) ensure(n int) {
-	if vm.sp+n <= len(vm.stack) {
+	if vm.th.sp+n <= len(vm.th.stack) {
 		return
 	}
-	size := 2 * len(vm.stack)
-	for size < vm.sp+n {
+	size := 2 * len(vm.th.stack)
+	for size < vm.th.sp+n {
 		size *= 2
 	}
 	s := make([]value.Value, size)
-	copy(s, vm.stack[:vm.sp])
-	vm.stack = s
+	copy(s, vm.th.stack[:vm.th.sp])
+	vm.th.stack = s
 }
 
 // callValue calls the value below the top argc stack entries. For a
 // function it pushes a frame (the caller's ip must be saved already); a
 // built-in runs at once and its result replaces callee and arguments.
 func (vm *VM) callValue(argc int) error {
-	callee := vm.stack[vm.sp-argc-1]
+	callee := vm.th.stack[vm.th.sp-argc-1]
 	switch callee.Kind() {
 	case value.Function:
 		return vm.callFunction(callee.Obj().(*bytecode.Function), nil, nil, argc, false)
@@ -723,13 +718,13 @@ func (vm *VM) callValue(argc int) error {
 // must not keep the slice after it returns. The capacity is capped, so
 // appending to it cannot overwrite the stack.
 func (vm *VM) callGo(argc int, fn func(args []value.Value) (value.Value, error)) error {
-	result, err := fn(vm.stack[vm.sp-argc : vm.sp : vm.sp])
+	result, err := fn(vm.th.stack[vm.th.sp-argc : vm.th.sp : vm.th.sp])
 	if err != nil {
 		return err
 	}
-	vm.sp -= argc + 1
-	vm.stack[vm.sp] = result
-	vm.sp++
+	vm.th.sp -= argc + 1
+	vm.th.stack[vm.th.sp] = result
+	vm.th.sp++
 	return nil
 }
 
@@ -810,7 +805,7 @@ func nativePart(m *value.MethodObj, this *value.ObjectObj) error {
 // newObject runs new: the class is below the argc arguments; it is replaced
 // by the new object, and the constructor (if any) is called on it.
 func (vm *VM) newObject(argc int) error {
-	cv := vm.stack[vm.sp-argc-1]
+	cv := vm.th.stack[vm.th.sp-argc-1]
 	if cv.Kind() != value.Class {
 		return value.Errorf(value.TypeError, "cannot create an object of %s with new", cv.Kind())
 	}
@@ -822,7 +817,7 @@ func (vm *VM) newObject(argc int) error {
 		return value.Errorf(value.TypeError, "native class %s has no constructor: its objects come from the functions of its module", c.Name)
 	}
 	obj := value.NewObject(c)
-	vm.stack[vm.sp-argc-1] = obj
+	vm.th.stack[vm.th.sp-argc-1] = obj
 	if c.Ctor == nil {
 		if argc > 0 {
 			return value.Errorf(value.ArgumentError, "class %s has no constructor, so new %s() takes no arguments (got %d)", c.Name, c.Name, argc)
@@ -835,12 +830,12 @@ func (vm *VM) newObject(argc int) error {
 		if s := vm.prof; s != nil {
 			s.countGo(nil, c.Ctor)
 		}
-		_, err := c.Ctor.Native(vm, obj.AsObject(), vm.stack[vm.sp-argc:vm.sp:vm.sp])
+		_, err := c.Ctor.Native(vm, obj.AsObject(), vm.th.stack[vm.th.sp-argc:vm.th.sp:vm.th.sp])
 		vm.afterGo()
 		if err != nil {
 			return err
 		}
-		vm.sp -= argc
+		vm.th.sp -= argc
 		return nil
 	}
 	if c.Ctor.Fn == nil {
@@ -872,7 +867,7 @@ func (vm *VM) callOp(op bytecode.Op, f *frame, ip, sp int) error {
 		ip += 4
 	}
 	f.ip = ip
-	vm.sp = sp
+	vm.th.sp = sp
 	if op == bytecode.OpCallV || op == bytecode.OpCallMethodV || op == bytecode.OpNewV {
 		var err error
 		if argc, err = vm.spread(); err != nil {
@@ -881,7 +876,7 @@ func (vm *VM) callOp(op bytecode.Op, f *frame, ip, sp int) error {
 	}
 	switch op {
 	case bytecode.OpCallMethod, bytecode.OpCallMethodV:
-		recv := vm.stack[vm.sp-argc-1]
+		recv := vm.th.stack[vm.th.sp-argc-1]
 		c := &vm.cacheOf(f.fn)[cache]
 		if recv.Kind() == value.Object && recv.AsObject().Class == c.class && c.method != nil {
 			return vm.invoke(c.method, recv, argc) // the cached method of this class
@@ -893,7 +888,7 @@ func (vm *VM) callOp(op bytecode.Op, f *frame, ip, sp int) error {
 		c.class, c.method, c.field = recv.AsObject().Class, m, -1 // a method entry has no data member slot
 		return vm.invoke(m, recv, argc)
 	case bytecode.OpCallDirect:
-		return vm.callFunction(vm.prog.Funcs[operand], objectOf(vm.stack[vm.sp-argc-1]), nil, argc, false)
+		return vm.callFunction(vm.prog.Funcs[operand], objectOf(vm.th.stack[vm.th.sp-argc-1]), nil, argc, false)
 	case bytecode.OpCallNative: // cache holds the member function's name
 		k := vm.globals[operand]
 		name := f.fn.Consts[cache].AsString()
@@ -905,10 +900,10 @@ func (vm *VM) callOp(op bytecode.Op, f *frame, ip, sp int) error {
 			return value.Errorf(value.MemberError, "native class %s has no member function %s", k.AsClass().Name, name)
 		}
 		// The Go code expects its own kind of Go value in this.
-		if this := objectOf(vm.stack[vm.sp-argc-1]); this == nil || !this.Class.IsSubclassOf(k.AsClass()) {
+		if this := objectOf(vm.th.stack[vm.th.sp-argc-1]); this == nil || !this.Class.IsSubclassOf(k.AsClass()) {
 			return bad(f, "CALL_NATIVE on an object that is not a "+k.AsClass().Name)
 		}
-		return vm.invokeGo(m, vm.stack[vm.sp-argc-1], argc)
+		return vm.invokeGo(m, vm.th.stack[vm.th.sp-argc-1], argc)
 	case bytecode.OpNew, bytecode.OpNewV:
 		return vm.newObject(argc)
 	}
@@ -920,7 +915,7 @@ func (vm *VM) callOp(op bytecode.Op, f *frame, ip, sp int) error {
 // instruction) in the common case, and reports whether it did; else
 // callOp must make the call. The run loop reloads its state either way.
 func (vm *VM) callFast(f *frame, ip, sp, argc int) bool {
-	callee := vm.stack[sp-argc-1]
+	callee := vm.th.stack[sp-argc-1]
 	switch callee.Kind() {
 	case value.Function:
 		return vm.enter(f, ip, sp, callee.Obj().(*bytecode.Function), nil, nil, argc)
@@ -934,7 +929,7 @@ func (vm *VM) callFast(f *frame, ip, sp, argc int) bool {
 // callMethodFast is callFast for CALL_METHOD whose inline cache holds the
 // method of the receiver's class, written in Kukel.
 func (vm *VM) callMethodFast(f *frame, ip, sp, argc, cache int) bool {
-	recv := vm.stack[sp-argc-1]
+	recv := vm.th.stack[sp-argc-1]
 	if recv.Kind() != value.Object {
 		return false
 	}
@@ -956,9 +951,9 @@ func (vm *VM) callMethodFast(f *frame, ip, sp, argc, cache int) bool {
 // then fail; a program that can be cancelled, as every one the Go API
 // runs, still takes this path). It reports whether it did.
 func (vm *VM) enter(f *frame, ip, sp int, fn *bytecode.Function, this *value.ObjectObj, cl *value.ClosureObj, argc int) bool {
-	n := len(vm.frames)
+	n := len(vm.th.frames)
 	if fn.HasRest || argc < fn.NumParams || argc > fn.NumParams+fn.NumOptional || vm.StepLimit > 0 || vm.cancel != nil && vm.cancel.flag.Load() ||
-		n >= MaxFrames || n == cap(vm.frames) || sp+fn.NumSlots+fn.MaxStack > len(vm.stack) {
+		n >= MaxFrames || n == cap(vm.th.frames) || sp+fn.NumSlots+fn.MaxStack > len(vm.th.stack) {
 		return false
 	}
 	if p := vm.prof; p != nil {
@@ -969,12 +964,12 @@ func (vm *VM) enter(f *frame, ip, sp int, fn *bytecode.Function, this *value.Obj
 	}
 	base := sp - argc
 	for i := sp; i < base+fn.NumSlots; i++ {
-		vm.stack[i] = value.NilValue
+		vm.th.stack[i] = value.NilValue
 	}
 	f.ip = ip
-	vm.sp = base + fn.NumSlots
-	vm.frames = vm.frames[:n+1]
-	fr := &vm.frames[n]
+	vm.th.sp = base + fn.NumSlots
+	vm.th.frames = vm.th.frames[:n+1]
+	fr := &vm.th.frames[n]
 	fr.fn, fr.ip, fr.base, fr.argc, fr.this, fr.ctor, fr.cl = fn, 0, base, argc, this, false, cl
 	return true
 }
@@ -993,33 +988,33 @@ func (vm *VM) callFunction(fn *bytecode.Function, this *value.ObjectObj, cl *val
 		if argc < fn.NumParams || (argc > maxArgs && !fn.HasRest) {
 			return argCountError(fn, argc)
 		}
-		if len(vm.frames) >= MaxFrames {
+		if len(vm.th.frames) >= MaxFrames {
 			return value.Errorf(value.StackOverflow, "stack overflow (more than %d nested calls)", MaxFrames)
 		}
-		base := vm.sp - argc
+		base := vm.th.sp - argc
 		var rest []value.Value
 		if fn.HasRest {
 			rest = []value.Value{}
 			if argc > maxArgs {
-				rest = append(rest, vm.stack[base+maxArgs:vm.sp]...)
-				vm.sp = base + maxArgs
+				rest = append(rest, vm.th.stack[base+maxArgs:vm.th.sp]...)
+				vm.th.sp = base + maxArgs
 			}
 		}
 		vm.ensure(fn.NumSlots + fn.MaxStack)
-		for i := vm.sp; i < base+fn.NumSlots; i++ {
-			vm.stack[i] = value.NilValue
+		for i := vm.th.sp; i < base+fn.NumSlots; i++ {
+			vm.th.stack[i] = value.NilValue
 		}
 		if fn.HasRest {
-			vm.stack[base+maxArgs] = value.MakeVector(rest)
+			vm.th.stack[base+maxArgs] = value.MakeVector(rest)
 		}
-		vm.sp = base + fn.NumSlots
+		vm.th.sp = base + fn.NumSlots
 		// Fill the new frame in place (cheaper than building and copying one).
-		n := len(vm.frames)
-		if n == cap(vm.frames) {
-			vm.frames = append(vm.frames, frame{})[:n]
+		n := len(vm.th.frames)
+		if n == cap(vm.th.frames) {
+			vm.th.frames = append(vm.th.frames, frame{})[:n]
 		}
-		vm.frames = vm.frames[:n+1]
-		fr := &vm.frames[n]
+		vm.th.frames = vm.th.frames[:n+1]
+		fr := &vm.th.frames[n]
 		fr.fn, fr.ip, fr.base, fr.argc, fr.this, fr.ctor, fr.cl = fn, 0, base, argc, this, ctor, cl
 		return nil
 	}
@@ -1113,8 +1108,8 @@ func (vm *VM) closure(f *frame, fn int) (value.Value, error) {
 	cells := make([]*value.CellObj, len(callee.Upvalues))
 	for i, u := range callee.Upvalues {
 		switch {
-		case u.FromLocal && u.Index < f.fn.NumSlots && vm.stack[f.base+u.Index].Kind() == value.Cell:
-			cells[i] = vm.stack[f.base+u.Index].AsCell()
+		case u.FromLocal && u.Index < f.fn.NumSlots && vm.th.stack[f.base+u.Index].Kind() == value.Cell:
+			cells[i] = vm.th.stack[f.base+u.Index].AsCell()
 		case !u.FromLocal && f.cl != nil && u.Index < len(f.cl.Cells):
 			cells[i] = f.cl.Cells[u.Index]
 		default:
@@ -1157,7 +1152,7 @@ func argCountError(fn *bytecode.Function, argc int) error {
 // spread replaces the vector on top of the stack by its elements and
 // returns how many there are.
 func (vm *VM) spread() (int, error) {
-	v := vm.stack[vm.sp-1]
+	v := vm.th.stack[vm.th.sp-1]
 	if v.Kind() != value.Vector {
 		return 0, value.Errorf(value.TypeError, "cannot spread %s (a vector is needed)", v.Kind())
 	}
@@ -1165,9 +1160,9 @@ func (vm *VM) spread() (int, error) {
 	if len(elems) > math.MaxUint16 {
 		return 0, value.Errorf(value.ArgumentError, "too many arguments (%d) in a spread call", len(elems))
 	}
-	vm.sp--
+	vm.th.sp--
 	vm.ensure(len(elems))
-	vm.sp += copy(vm.stack[vm.sp:], elems)
+	vm.th.sp += copy(vm.th.stack[vm.th.sp:], elems)
 	return len(elems), nil
 }
 
@@ -1175,10 +1170,10 @@ func (vm *VM) spread() (int, error) {
 // frame's ip must point at the current instruction.
 func (vm *VM) trace() []TraceEntry {
 	var t []TraceEntry
-	for i := len(vm.frames) - 1; i >= 0; i-- {
-		f := vm.frames[i]
+	for i := len(vm.th.frames) - 1; i >= 0; i-- {
+		f := vm.th.frames[i]
 		pc := f.ip
-		if i < len(vm.frames)-1 {
+		if i < len(vm.th.frames)-1 {
 			pc-- // a caller's ip is just past its CALL instruction
 		}
 		t = append(t, TraceEntry{Func: f.fn.FuncName, File: f.fn.File, Line: f.fn.LineAt(pc)})
@@ -1282,7 +1277,7 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 		}
 		if err == errGenReturn { // YIELD, or GENERATOR in the first frame (genOp)
 			r, vm.genResult = vm.genResult, value.NilValue
-			vm.sp = vm.genSP
+			vm.th.sp = vm.genSP
 			return r, nil
 		}
 		re := err.(*RuntimeError)
@@ -1291,7 +1286,7 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 				re = e.(*RuntimeError)
 			}
 		}
-		if vm.DebugUncaught != nil && !re.Fatal && !re.closing && vm.loopClosing == 0 && !slices.ContainsFunc(vm.handlers, func(h handler) bool { return !h.finally && h.loop == 0 }) {
+		if vm.DebugUncaught != nil && !re.Fatal && !re.closing && vm.th.loopClosing == 0 && !slices.ContainsFunc(vm.th.handlers, func(h handler) bool { return !h.finally && h.loop == 0 }) {
 			if e := vm.DebugUncaught(vm, re); e != nil {
 				re = vm.wrap(e).(*RuntimeError)
 			}
@@ -1309,22 +1304,22 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 // closing one is stopped by a fatal error, that error goes on instead (a
 // close that throws is ignored, as with's is).
 func (vm *VM) catch(re *RuntimeError, stopDepth int) (*RuntimeError, bool) {
-	for n := len(vm.handlers); n > 0 && !re.Fatal; n = len(vm.handlers) {
-		h := vm.handlers[n-1]
+	for n := len(vm.th.handlers); n > 0 && !re.Fatal; n = len(vm.th.handlers) {
+		h := vm.th.handlers[n-1]
 		if h.frame < stopDepth {
 			break
 		}
-		vm.handlers = vm.handlers[:n-1]
+		vm.th.handlers = vm.th.handlers[:n-1]
 		if h.loop != 0 {
 			g := vm.popLoop(h)
 			vm.dropFrames(h.frame + 1)
-			vm.sp = h.sp
+			vm.th.sp = h.sp
 			if g == nil {
 				continue
 			}
-			vm.loopClosing++ // (what the close throws is dropped: the debugger is not told it is uncaught)
+			vm.th.loopClosing++ // (what the close throws is dropped: the debugger is not told it is uncaught)
 			_, _, err := vm.resume(g, true, value.NilValue)
-			vm.loopClosing--
+			vm.th.loopClosing--
 			if err != nil {
 				if e, ok := err.(*RuntimeError); ok && e.Fatal {
 					re = e
@@ -1336,23 +1331,23 @@ func (vm *VM) catch(re *RuntimeError, stopDepth int) (*RuntimeError, bool) {
 			continue // closing a generator skips its catch blocks
 		}
 		vm.dropFrames(h.frame + 1)
-		vm.frames[h.frame].ip = h.pc
-		vm.sp = h.sp
+		vm.th.frames[h.frame].ip = h.pc
+		vm.th.sp = h.sp
 		v := re.Value
 		if h.finally {
 			v = value.MakeInternal(re)
 		}
 		vm.ensure(1)
-		vm.stack[vm.sp] = v
-		vm.sp++
+		vm.th.stack[vm.th.sp] = v
+		vm.th.sp++
 		return re, true
 	}
 	// Not caught here (or fatal): the frames above stopDepth are gone, and
 	// so are their handlers, so that a VM used again (an embedded
 	// interpreter after a step limit) has no stale ones.
-	for n := len(vm.handlers); n > 0 && vm.handlers[n-1].frame >= stopDepth; n-- {
-		vm.popLoop(vm.handlers[n-1]) // (its generator is not closed: a fatal exception runs no finally)
-		vm.handlers = vm.handlers[:n-1]
+	for n := len(vm.th.handlers); n > 0 && vm.th.handlers[n-1].frame >= stopDepth; n-- {
+		vm.popLoop(vm.th.handlers[n-1]) // (its generator is not closed: a fatal exception runs no finally)
+		vm.th.handlers = vm.th.handlers[:n-1]
 	}
 	vm.dropFrames(stopDepth)
 	return re, false
@@ -1363,7 +1358,7 @@ func (vm *VM) catch(re *RuntimeError, stopDepth int) (*RuntimeError, bool) {
 // closure capturing sp and f would keep them out of registers.)
 func (vm *VM) fail(f *frame, start, sp int, e error) (value.Value, error) {
 	f.ip = start
-	vm.sp = sp
+	vm.th.sp = sp
 	return value.NilValue, vm.wrap(e)
 }
 
@@ -1371,11 +1366,12 @@ func (vm *VM) fail(f *frame, start, sp int, e error) (value.Value, error) {
 // count drops back to stopDepth, or an exception is thrown. It returns the
 // exception without unwinding.
 func (vm *VM) run(stopDepth int) (result value.Value, err error) {
-	f := &vm.frames[len(vm.frames)-1]
+	th := vm.th // (a local: vm.th.x in each place made run too big for Go to inline ReadU16)
+	f := &th.frames[len(th.frames)-1]
 	code, consts, base := f.fn.Code, f.fn.Consts, f.base
 	ip := f.ip
-	stack := vm.stack
-	sp := vm.sp
+	stack := th.stack
+	sp := th.sp
 
 	for {
 		start := ip
@@ -1387,7 +1383,7 @@ func (vm *VM) run(stopDepth int) (result value.Value, err error) {
 
 		case bytecode.OpBreak: // a line start in code the debugger copied
 			if vm.Debug != nil {
-				f.ip, vm.sp = start, sp // for the hook's look at the frames
+				f.ip, th.sp = start, sp // for the hook's look at the frames
 				if e := vm.Debug(vm); e != nil {
 					return vm.fail(f, start, sp, e)
 				}
@@ -1628,9 +1624,9 @@ func (vm *VM) run(stopDepth int) (result value.Value, err error) {
 			it := stack[base+bytecode.ReadU16(code, ip)]
 			if it.Kind() != value.Iterator { // a generator: its step runs in this loop (genNext)
 				if e := vm.genNext(f, ip, sp, it); e != nil {
-					return vm.fail(&vm.frames[len(vm.frames)-1], start, sp, e)
+					return vm.fail(&th.frames[len(th.frames)-1], start, sp, e)
 				}
-				stack, sp, f = vm.stack, vm.sp, &vm.frames[len(vm.frames)-1]
+				stack, sp, f = th.stack, th.sp, &th.frames[len(th.frames)-1]
 				code, consts, base, ip = f.fn.Code, f.fn.Consts, f.base, f.ip
 				break
 			}
@@ -1760,8 +1756,8 @@ func (vm *VM) run(stopDepth int) (result value.Value, err error) {
 				}
 			}
 			// A built-in has finished; a function has a new frame.
-			stack, sp = vm.stack, vm.sp
-			f = &vm.frames[len(vm.frames)-1]
+			stack, sp = th.stack, th.sp
+			f = &th.frames[len(th.frames)-1]
 			code, consts, base, ip = f.fn.Code, f.fn.Consts, f.base, f.ip
 
 		case bytecode.OpReturn, bytecode.OpReturnNil:
@@ -1777,15 +1773,15 @@ func (vm *VM) run(stopDepth int) (result value.Value, err error) {
 			sp = f.base - 1 // drop the slots, the operands and the callee
 			stack[sp] = r
 			sp++
-			vm.frames = vm.frames[:len(vm.frames)-1]
-			for n := len(vm.handlers); n > 0 && vm.handlers[n-1].frame >= len(vm.frames); n-- {
-				vm.handlers = vm.handlers[:n-1] // (the compiler pops them; this is a safety net)
+			th.frames = th.frames[:len(th.frames)-1]
+			for n := len(th.handlers); n > 0 && th.handlers[n-1].frame >= len(th.frames); n-- {
+				th.handlers = th.handlers[:n-1] // (the compiler pops them; this is a safety net)
 			}
-			if len(vm.frames) == stopDepth {
-				vm.sp = sp - 1
+			if len(th.frames) == stopDepth {
+				th.sp = sp - 1
 				return r, nil
 			}
-			f = &vm.frames[len(vm.frames)-1]
+			f = &th.frames[len(th.frames)-1]
 			code, consts, base, ip = f.fn.Code, f.fn.Consts, f.base, f.ip
 			if vm.watched && vm.prof != nil && vm.prof.want.Load() {
 				// A sample on the way back too: the time of returning from a
@@ -2113,29 +2109,29 @@ func (vm *VM) run(stopDepth int) (result value.Value, err error) {
 				}
 				return vm.genResult, nil
 			}
-			stack, sp, f = vm.stack, vm.sp, &vm.frames[len(vm.frames)-1]
+			stack, sp, f = th.stack, th.sp, &th.frames[len(th.frames)-1]
 			code, consts, base, ip = f.fn.Code, f.fn.Consts, f.base, f.ip
 
 		case bytecode.OpTryPush:
-			vm.handlers = append(vm.handlers, handler{
-				frame:   len(vm.frames) - 1,
+			th.handlers = append(th.handlers, handler{
+				frame:   len(th.frames) - 1,
 				pc:      bytecode.ReadU32(code, ip+2),
 				sp:      sp,
 				finally: bytecode.ReadU16(code, ip) == 1,
 			})
 			ip += 6
 		case bytecode.OpTryPop:
-			if n := len(vm.handlers); n == 0 || vm.handlers[n-1].frame != len(vm.frames)-1 {
+			if n := len(th.handlers); n == 0 || th.handlers[n-1].frame != len(th.frames)-1 {
 				return vm.fail(f, start, sp, bad(f, "TRY_POP without a handler"))
 			}
-			vm.handlers = vm.handlers[:len(vm.handlers)-1]
+			th.handlers = th.handlers[:len(th.handlers)-1]
 		case bytecode.OpThrow:
 			sp--
 			if v := stack[sp]; v.Kind() != value.Object || !v.AsObject().Class.IsSubclassOf(vm.errorClass) {
 				return vm.fail(f, start, sp, value.Errorf(value.TypeError, "only Error objects can be thrown, not %s (throw new Error(message, kind))", v.Kind()))
 			}
 			f.ip = start
-			vm.sp = sp
+			th.sp = sp
 			return value.NilValue, vm.throwValue(stack[sp])
 		case bytecode.OpRethrow:
 			sp--
@@ -2143,7 +2139,7 @@ func (vm *VM) run(stopDepth int) (result value.Value, err error) {
 			if stack[sp].Kind() != value.Internal || !ok {
 				return vm.fail(f, start, sp, bad(f, "RETHROW without a pending exception"))
 			}
-			vm.sp = sp
+			th.sp = sp
 			return value.NilValue, re
 
 		default: // the generators' instructions (genStep), or a bad opcode
@@ -2166,8 +2162,8 @@ type DebugFrame struct {
 // Frames gives the calls the program is in, outermost first; the last is
 // the one at the BREAK the debug hook was called for.
 func (vm *VM) Frames() []DebugFrame {
-	out := make([]DebugFrame, len(vm.frames))
-	for i, f := range vm.frames {
+	out := make([]DebugFrame, len(vm.th.frames))
+	for i, f := range vm.th.frames {
 		pc := vm.framePC(i)
 		out[i] = DebugFrame{Func: f.fn, Line: f.fn.LineAt(pc), This: f.this, PC: pc}
 	}
@@ -2186,8 +2182,8 @@ func (vm *VM) FlushOutput() error {
 
 // framePC is the pc frame i is at.
 func (vm *VM) framePC(i int) int {
-	pc := vm.frames[i].ip
-	if i < len(vm.frames)-1 && pc > 0 {
+	pc := vm.th.frames[i].ip
+	if i < len(vm.th.frames)-1 && pc > 0 {
 		pc-- // a caller's ip is past its call instruction
 	}
 	return pc
@@ -2205,7 +2201,7 @@ type DebugVar struct {
 // the one the code sees. A function without Locals (from a .kkc file) gives
 // all its slots by SlotNames (a slot that two blocks share has both names).
 func (vm *VM) Vars(i int) []DebugVar {
-	f := vm.frames[i]
+	f := vm.th.frames[i]
 	var vars []DebugVar
 	if f.cl != nil {
 		for j, u := range f.fn.Upvalues {
@@ -2215,7 +2211,7 @@ func (vm *VM) Vars(i int) []DebugVar {
 		}
 	}
 	for _, l := range vm.slots(i) {
-		v := vm.stack[f.base+l.Slot]
+		v := vm.th.stack[f.base+l.Slot]
 		if v.Kind() == value.Cell {
 			v = v.AsCell().V
 		}
@@ -2228,11 +2224,11 @@ func (vm *VM) Vars(i int) []DebugVar {
 // with that name, the later one) the value v, and reports whether there
 // is one.
 func (vm *VM) SetVar(i int, name string, v value.Value) bool {
-	f := vm.frames[i]
+	f := vm.th.frames[i]
 	live := vm.slots(i)
 	for j := len(live) - 1; j >= 0; j-- {
 		if live[j].Name == name {
-			at := &vm.stack[f.base+live[j].Slot]
+			at := &vm.th.stack[f.base+live[j].Slot]
 			if at.Kind() == value.Cell {
 				at.AsCell().V = v
 			} else {
@@ -2254,7 +2250,7 @@ func (vm *VM) SetVar(i int, name string, v value.Value) bool {
 
 // slots gives the named slots of frame i in scope where it is, by slot.
 func (vm *VM) slots(i int) []bytecode.LocalInfo {
-	f := vm.frames[i]
+	f := vm.th.frames[i]
 	var live []bytecode.LocalInfo
 	if f.fn.Locals != nil {
 		pc := vm.framePC(i)

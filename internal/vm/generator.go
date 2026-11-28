@@ -189,43 +189,43 @@ var errGenReturn = errors.New("generator step done")
 // frame, then run goes on (nil), or returns (errGenReturn), or the
 // instruction throws (a *RuntimeError).
 func (vm *VM) genStep(stopDepth int) error {
-	f := &vm.frames[len(vm.frames)-1]
-	start, sp := f.ip, vm.sp
+	f := &vm.th.frames[len(vm.th.frames)-1]
+	start, sp := f.ip, vm.th.sp
 	err := vm.genOp(start, sp, stopDepth)
 	if err == nil || err == errGenReturn {
 		return err
 	}
-	f = &vm.frames[len(vm.frames)-1]
-	f.ip, vm.sp = start, sp
+	f = &vm.th.frames[len(vm.th.frames)-1]
+	f.ip, vm.th.sp = start, sp
 	return vm.wrap(err)
 }
 
 // genOp does the instruction at start in the top frame, with the stack
-// depth sp. It leaves the state in vm.sp and the frame's ip, or returns
+// depth sp. It leaves the state in vm.th.sp and the frame's ip, or returns
 // errGenReturn, or an error (the frame is then the instruction's).
 func (vm *VM) genOp(start, sp, stopDepth int) error {
-	f := &vm.frames[len(vm.frames)-1]
+	f := &vm.th.frames[len(vm.th.frames)-1]
 	code := f.fn.Code
 	op := bytecode.Op(code[start])
 	if op == bytecode.OpBreak {
 		op = f.fn.Saved[start] // in the debugger's copy of the code
 	}
 	ip := start + 1
-	f.ip, vm.sp = ip, sp // (a caller's ip is within its instruction for the trace)
+	f.ip, vm.th.sp = ip, sp // (a caller's ip is within its instruction for the trace)
 	switch op {
 	case bytecode.OpIterInit:
-		x := vm.stack[sp-1]
+		x := vm.th.stack[sp-1]
 		_, err := value.NewIterator(x)
 		it, err := vm.iterate(x, err, sp-1)
 		if err != nil {
 			return err
 		}
-		vm.stack[sp-1] = it
+		vm.th.stack[sp-1] = it
 	case bytecode.OpIterNext:
-		return vm.genNext(f, ip, sp, vm.stack[f.base+bytecode.ReadU16(code, ip)])
+		return vm.genNext(f, ip, sp, vm.th.stack[f.base+bytecode.ReadU16(code, ip)])
 	case bytecode.OpIterClose:
 		f.ip = ip + 2
-		if err := vm.iterClose(f, vm.stack[f.base+bytecode.ReadU16(code, ip)]); err != nil {
+		if err := vm.iterClose(f, vm.th.stack[f.base+bytecode.ReadU16(code, ip)]); err != nil {
 			return err
 		}
 	case bytecode.OpGenerator: // it returns the generator, as RETURN does
@@ -233,24 +233,24 @@ func (vm *VM) genOp(start, sp, stopDepth int) error {
 		if err != nil {
 			return err
 		}
-		vm.sp = f.base - 1
-		vm.stack[vm.sp] = r
-		vm.frames = vm.frames[:len(vm.frames)-1]
-		if len(vm.frames) == stopDepth {
-			vm.genResult, vm.genSP = r, vm.sp
+		vm.th.sp = f.base - 1
+		vm.th.stack[vm.th.sp] = r
+		vm.th.frames = vm.th.frames[:len(vm.th.frames)-1]
+		if len(vm.th.frames) == stopDepth {
+			vm.genResult, vm.genSP = r, vm.th.sp
 			return errGenReturn
 		}
-		vm.sp++
+		vm.th.sp++
 	case bytecode.OpYield, bytecode.OpYieldValue:
 		g := vm.running(f)
 		if g == nil {
 			return bad(f, "YIELD outside a step of its generator")
 		}
-		return vm.yield(f, g, vm.stack[sp-1], ip, sp-1, stopDepth, op == bytecode.OpYieldValue)
+		return vm.yield(f, g, vm.th.stack[sp-1], ip, sp-1, stopDepth, op == bytecode.OpYieldValue)
 	case bytecode.OpIterSend:
-		f.ip, vm.sp = ip+2, sp-1
-		if gi, ok := vm.stack[f.base+bytecode.ReadU16(code, ip)].Obj().(*genIter); ok && gi.g.next == nil {
-			gi.g.sent = vm.stack[sp-1] // the next ITER_NEXT's step gets it
+		f.ip, vm.th.sp = ip+2, sp-1
+		if gi, ok := vm.th.stack[f.base+bytecode.ReadU16(code, ip)].Obj().(*genIter); ok && gi.g.next == nil {
+			gi.g.sent = vm.th.stack[sp-1] // the next ITER_NEXT's step gets it
 		}
 	case bytecode.OpGenReturn:
 		g := vm.running(f)
@@ -259,8 +259,8 @@ func (vm *VM) genOp(start, sp, stopDepth int) error {
 		}
 		return vm.genReturn(f, g, stopDepth)
 	case bytecode.OpAbsent:
-		vm.stack[sp] = value.Absent
-		vm.sp = sp + 1
+		vm.th.stack[sp] = value.Absent
+		vm.th.sp = sp + 1
 	case bytecode.OpNamedCall:
 		// The call instruction after it, whose arguments hold ABSENT: the
 		// function's frame starts at its NamedEntry.
@@ -268,17 +268,17 @@ func (vm *VM) genOp(start, sp, stopDepth int) error {
 		if call == bytecode.OpBreak {
 			call = f.fn.Saved[ip]
 		}
-		n := len(vm.frames)
+		n := len(vm.th.frames)
 		if err := vm.callOp(call, f, ip+1, sp); err != nil {
 			return err
 		}
-		if len(vm.frames) > n {
-			if nf := &vm.frames[len(vm.frames)-1]; nf.fn.NamedEntry != 0 {
+		if len(vm.th.frames) > n {
+			if nf := &vm.th.frames[len(vm.th.frames)-1]; nf.fn.NamedEntry != 0 {
 				nf.ip = nf.fn.NamedEntry
 			}
 		}
 	case bytecode.OpJumpIfGiven: // the compiler's jumps forward; one back is a step, as in JUMP_IF_ARG
-		if n := bytecode.ReadU16(code, ip); n < f.argc && !vm.stack[f.base+n].IsAbsent() {
+		if n := bytecode.ReadU16(code, ip); n < f.argc && !vm.th.stack[f.base+n].IsAbsent() {
 			t := bytecode.ReadU32(code, ip+2)
 			if t < ip {
 				if err := vm.step(start); err != nil {
@@ -301,21 +301,21 @@ func (vm *VM) makeGenerator(f *frame, ip, sp int) (value.Value, error) {
 	if vm.genClass == nil {
 		return value.NilValue, value.Errorf(value.InternalError, "the program has no Generator class")
 	}
-	if g := vm.generatorOf(vm.stack[f.base-1]); g != nil && g.state == genRunning || f.ctor {
+	if g := vm.generatorOf(vm.th.stack[f.base-1]); g != nil && g.state == genRunning || f.ctor {
 		return value.NilValue, bad(f, "GENERATOR in a running generator or a constructor")
 	}
-	if n := len(vm.handlers); n > 0 && vm.handlers[n-1].frame == len(vm.frames)-1 {
+	if n := len(vm.th.handlers); n > 0 && vm.th.handlers[n-1].frame == len(vm.th.frames)-1 {
 		return value.NilValue, bad(f, "GENERATOR with a handler registered")
 	}
 	g := &generator{fn: f.fn, this: f.this, cl: f.cl, argc: f.argc, ip: ip}
-	g.slots = append([]value.Value(nil), vm.stack[f.base:sp]...)
+	g.slots = append([]value.Value(nil), vm.th.stack[f.base:sp]...)
 	g.obj = &value.ObjectObj{Class: vm.genClass, State: g}
 	return value.ObjectValue(g.obj), nil
 }
 
 // running gives the generator whose step frame f (the top one) runs.
 func (vm *VM) running(f *frame) *generator {
-	if g := vm.generatorOf(vm.stack[f.base-1]); g != nil && g.state == genRunning {
+	if g := vm.generatorOf(vm.th.stack[f.base-1]); g != nil && g.state == genRunning {
 		return g
 	}
 	return nil
@@ -327,7 +327,7 @@ func (vm *VM) running(f *frame) *generator {
 // stopDepth); a step of a for-each loop (inline) gives the loop its
 // value(s), and the loop goes on.
 func (vm *VM) yield(f *frame, g *generator, v value.Value, ip, sp, stopDepth int, recv bool) error {
-	if !g.inline && len(vm.frames)-1 != stopDepth {
+	if !g.inline && len(vm.th.frames)-1 != stopDepth {
 		return bad(f, "YIELD outside a step of its generator")
 	}
 	if g.closing {
@@ -336,18 +336,18 @@ func (vm *VM) yield(f *frame, g *generator, v value.Value, ip, sp, stopDepth int
 	vm.suspend(f, g, ip, sp)
 	g.recv = recv
 	if !g.inline {
-		vm.genResult, vm.genSP = v, vm.sp
+		vm.genResult, vm.genSP = v, vm.th.sp
 		return errGenReturn
 	}
 	g.inline = false
 	vm.ensure(2)
 	if g.two {
-		vm.stack[vm.sp] = value.MakeInt(g.gi.i)
-		vm.sp++
+		vm.th.stack[vm.th.sp] = value.MakeInt(g.gi.i)
+		vm.th.sp++
 	}
 	g.gi.i++
-	vm.stack[vm.sp] = v
-	vm.sp++
+	vm.th.stack[vm.th.sp] = v
+	vm.th.sp++
 	return nil
 }
 
@@ -361,7 +361,7 @@ func (vm *VM) genYield(f *frame, ip, sp, stopDepth int) (done bool, err error) {
 	if g == nil {
 		return false, bad(f, "YIELD outside a step of its generator")
 	}
-	err = vm.yield(f, g, vm.stack[sp-1], ip, sp-1, stopDepth, false)
+	err = vm.yield(f, g, vm.th.stack[sp-1], ip, sp-1, stopDepth, false)
 	if err == errGenReturn {
 		return true, nil
 	}
@@ -371,62 +371,62 @@ func (vm *VM) genYield(f *frame, ip, sp, stopDepth int) (done bool, err error) {
 // suspend keeps frame f (the top one, with the stack up to sp) in g, to go
 // on at ip, with its try handlers, and drops it.
 func (vm *VM) suspend(f *frame, g *generator, ip, sp int) {
-	top := len(vm.frames) - 1
+	top := len(vm.th.frames) - 1
 	g.ip = ip
-	g.slots = append(g.slots[:0], vm.stack[f.base:sp]...)
-	n := len(vm.handlers)
-	for n > 0 && vm.handlers[n-1].frame == top {
+	g.slots = append(g.slots[:0], vm.th.stack[f.base:sp]...)
+	n := len(vm.th.handlers)
+	for n > 0 && vm.th.handlers[n-1].frame == top {
 		n--
 	}
-	g.handlers = append(g.handlers[:0], vm.handlers[n:]...)
+	g.handlers = append(g.handlers[:0], vm.th.handlers[n:]...)
 	g.loops = g.loops[:0]
-	for i := n; i < len(vm.handlers); i++ {
-		if h := vm.handlers[i]; h.loop != 0 {
+	for i := n; i < len(vm.th.handlers); i++ {
+		if h := vm.th.handlers[i]; h.loop != 0 {
 			var lg *generator
-			if int(h.loop) <= len(vm.loops) {
-				lg = vm.loops[h.loop-1]
+			if int(h.loop) <= len(vm.th.loops) {
+				lg = vm.th.loops[h.loop-1]
 			}
 			g.loops = append(g.loops, lg)
 		}
 	}
-	for i := len(vm.handlers) - 1; i >= n; i-- {
-		vm.popLoop(vm.handlers[i])
+	for i := len(vm.th.handlers) - 1; i >= n; i-- {
+		vm.popLoop(vm.th.handlers[i])
 	}
 	for i := range g.handlers {
 		g.handlers[i].sp -= f.base
 	}
-	vm.handlers = vm.handlers[:n]
+	vm.th.handlers = vm.th.handlers[:n]
 	g.state = genReady
-	vm.frames = vm.frames[:top]
-	vm.sp = f.base - 1
+	vm.th.frames = vm.th.frames[:top]
+	vm.th.sp = f.base - 1
 }
 
 // genReturn is GEN_RETURN in frame f (the top one) of generator g: g is
 // done, and its frame dropped. A nested run ends (errGenReturn); a
 // for-each loop goes on at its end.
 func (vm *VM) genReturn(f *frame, g *generator, stopDepth int) error {
-	top := len(vm.frames) - 1
+	top := len(vm.th.frames) - 1
 	if !g.inline && top != stopDepth {
 		return bad(f, "GEN_RETURN outside a step of its generator")
 	}
-	if g.inline && g.end < vm.frames[top-1].ip { // the loop jumps back to go on: a step (see genNext)
+	if g.inline && g.end < vm.th.frames[top-1].ip { // the loop jumps back to go on: a step (see genNext)
 		if err := vm.step(pcTop); err != nil {
 			return err
 		}
 	}
-	for n := len(vm.handlers); n > 0 && vm.handlers[n-1].frame == top; n-- { // (the verifier lets none through)
-		vm.popLoop(vm.handlers[n-1])
-		vm.handlers = vm.handlers[:n-1]
+	for n := len(vm.th.handlers); n > 0 && vm.th.handlers[n-1].frame == top; n-- { // (the verifier lets none through)
+		vm.popLoop(vm.th.handlers[n-1])
+		vm.th.handlers = vm.th.handlers[:n-1]
 	}
-	vm.frames = vm.frames[:top]
-	vm.sp = f.base - 1
+	vm.th.frames = vm.th.frames[:top]
+	vm.th.sp = f.base - 1
 	inline := g.inline
 	g.finish()
 	if !inline {
-		vm.genResult, vm.genSP = value.NilValue, vm.sp
+		vm.genResult, vm.genSP = value.NilValue, vm.th.sp
 		return errGenReturn
 	}
-	vm.frames[top-1].ip = g.end
+	vm.th.frames[top-1].ip = g.end
 	return nil
 }
 
@@ -464,7 +464,7 @@ func (vm *VM) resume(g *generator, closing bool, sent value.Value) (value.Value,
 		g.state, g.slots = genDone, nil
 		return value.NilValue, false, nil
 	}
-	sp0, depth := vm.sp, len(vm.frames)
+	sp0, depth := vm.th.sp, len(vm.th.frames)
 	g.sent = sent
 	if err := vm.enterGenerator(g); err != nil {
 		return value.NilValue, false, err
@@ -482,7 +482,7 @@ func (vm *VM) resume(g *generator, closing bool, sent value.Value) (value.Value,
 	if err == nil {
 		r, err = vm.execute(depth)
 	}
-	vm.sp = sp0
+	vm.th.sp = sp0
 	if err == nil && g.state == genReady {
 		return r, true, nil // it yielded r
 	}
@@ -500,34 +500,34 @@ func (vm *VM) enterGenerator(g *generator) error {
 	if err := vm.step(pcCaller); err != nil {
 		return err
 	}
-	depth := len(vm.frames)
+	depth := len(vm.th.frames)
 	if depth >= MaxFrames {
 		return value.Errorf(value.StackOverflow, "stack overflow (more than %d nested calls)", MaxFrames)
 	}
 	if s := vm.prof; s != nil {
 		s.count(g.fn)
 	}
-	sp0 := vm.sp
+	sp0 := vm.th.sp
 	vm.ensure(1 + len(g.slots) + g.fn.MaxStack)
-	vm.stack[sp0] = value.ObjectValue(g.obj)
+	vm.th.stack[sp0] = value.ObjectValue(g.obj)
 	base := sp0 + 1
-	vm.sp = base + copy(vm.stack[base:], g.slots)
+	vm.th.sp = base + copy(vm.th.stack[base:], g.slots)
 	if g.recv {
-		vm.stack[vm.sp] = g.sent
-		vm.sp++
+		vm.th.stack[vm.th.sp] = g.sent
+		vm.th.sp++
 		g.recv, g.sent = false, value.NilValue
 	} else if !g.sent.IsNil() {
 		g.sent = value.NilValue // sent to a yield that takes no value: dropped, not kept for a later one
 	}
-	vm.frames = append(vm.frames, frame{fn: g.fn, ip: g.ip, base: base, argc: g.argc, this: g.this, cl: g.cl})
+	vm.th.frames = append(vm.th.frames, frame{fn: g.fn, ip: g.ip, base: base, argc: g.argc, this: g.this, cl: g.cl})
 	loops := g.loops
 	for _, h := range g.handlers {
 		h.frame, h.sp = depth, h.sp+base
 		if h.loop != 0 && len(loops) > 0 {
-			vm.loops = append(vm.loops, loops[0])
-			loops, h.loop = loops[1:], int32(len(vm.loops))
+			vm.th.loops = append(vm.th.loops, loops[0])
+			loops, h.loop = loops[1:], int32(len(vm.th.loops))
 		}
-		vm.handlers = append(vm.handlers, h)
+		vm.th.handlers = append(vm.th.handlers, h)
 	}
 	g.handlers, g.loops = g.handlers[:0], g.loops[:0]
 	g.state, g.started, g.closing = genRunning, true, false
@@ -550,7 +550,7 @@ func (vm *VM) genNext(f *frame, ip, sp int, it value.Value) error {
 	}
 	code := f.fn.Code
 	g, two, end := gi.g, bytecode.ReadU16(code, ip+2) == 2, bytecode.ReadU32(code, ip+4)
-	f.ip, vm.sp = ip+8, sp
+	f.ip, vm.th.sp = ip+8, sp
 	if g.next == nil && g.state == genReady {
 		if err := vm.enterGenerator(g); err != nil {
 			return err
@@ -559,7 +559,7 @@ func (vm *VM) genNext(f *frame, ip, sp int, it value.Value) error {
 		return nil
 	}
 	count, v, more, err := vm.iterNext(f, it)
-	f = &vm.frames[len(vm.frames)-1] // a step may have moved them
+	f = &vm.th.frames[len(vm.th.frames)-1] // a step may have moved them
 	if err != nil {
 		return err
 	}
@@ -573,11 +573,11 @@ func (vm *VM) genNext(f *frame, ip, sp int, it value.Value) error {
 		return nil
 	}
 	if two {
-		vm.stack[sp] = count
+		vm.th.stack[sp] = count
 		sp++
 	}
-	vm.stack[sp] = v
-	vm.sp = sp + 1
+	vm.th.stack[sp] = v
+	vm.th.sp = sp + 1
 	return nil
 }
 
@@ -608,8 +608,8 @@ func (vm *VM) iterate(x value.Value, e error, sp int) (value.Value, error) {
 			return value.NilValue, value.Errorf(value.TypeError, "%s::iter() must give a generator, not %s", k.Name, typeName(v))
 		}
 	}
-	vm.loops = append(vm.loops, g)
-	vm.handlers = append(vm.handlers, handler{frame: len(vm.frames) - 1, sp: sp, loop: int32(len(vm.loops))})
+	vm.th.loops = append(vm.th.loops, g)
+	vm.th.handlers = append(vm.th.handlers, handler{frame: len(vm.th.frames) - 1, sp: sp, loop: int32(len(vm.th.loops))})
 	return value.MakeInternal(&genIter{g: g}), nil
 }
 
@@ -644,25 +644,25 @@ func (vm *VM) iterClose(f *frame, it value.Value) error {
 		return nil // a vector, map or string
 	}
 	gi.closed = true
-	n := len(vm.handlers)
-	if n == 0 || vm.handlers[n-1].loop == 0 || vm.popLoop(vm.handlers[n-1]) != gi.g || vm.handlers[n-1].frame != len(vm.frames)-1 {
+	n := len(vm.th.handlers)
+	if n == 0 || vm.th.handlers[n-1].loop == 0 || vm.popLoop(vm.th.handlers[n-1]) != gi.g || vm.th.handlers[n-1].frame != len(vm.th.frames)-1 {
 		return bad(f, "ITER_CLOSE without its loop's handler")
 	}
-	vm.handlers = vm.handlers[:n-1]
+	vm.th.handlers = vm.th.handlers[:n-1]
 	_, _, err := vm.resume(gi.g, true, value.NilValue)
 	return err
 }
 
 // popLoop gives the generator of h, the handler of a for-each loop, and
-// drops it (with any left above it) from vm.loops; nil if h has none.
+// drops it (with any left above it) from vm.th.loops; nil if h has none.
 func (vm *VM) popLoop(h handler) *generator {
 	i := int(h.loop) - 1
-	if i < 0 || i >= len(vm.loops) {
+	if i < 0 || i >= len(vm.th.loops) {
 		return nil
 	}
-	g := vm.loops[i]
-	clear(vm.loops[i:])
-	vm.loops = vm.loops[:i]
+	g := vm.th.loops[i]
+	clear(vm.th.loops[i:])
+	vm.th.loops = vm.th.loops[:i]
 	return g
 }
 
@@ -670,10 +670,10 @@ func (vm *VM) popLoop(h handler) *generator {
 // them. A generator whose step one of them ran for a for-each loop
 // (inline) has ended (a step of a nested run ends in resume).
 func (vm *VM) dropFrames(n int) {
-	for i := len(vm.frames) - 1; i >= n; i-- {
-		if g := vm.generatorOf(vm.stack[vm.frames[i].base-1]); g != nil && g.state == genRunning && g.inline {
+	for i := len(vm.th.frames) - 1; i >= n; i-- {
+		if g := vm.generatorOf(vm.th.stack[vm.th.frames[i].base-1]); g != nil && g.state == genRunning && g.inline {
 			g.finish()
 		}
 	}
-	vm.frames = vm.frames[:n]
+	vm.th.frames = vm.th.frames[:n]
 }

@@ -93,7 +93,11 @@ change to every subsystem that follows it.
   other goroutines post to its event loop. Tk runs on the process's main
   thread only.
 - **Speed.** `callGo` stays inlinable (`go build -gcflags=-m ./internal/vm
-  2>&1 | grep callGo`); new `VM` fields go last; a change to a hot path is
+  2>&1 | grep callGo`); `run` stays below Go's size limit for "big
+  functions", past which it inlines only the smallest calls (`go build
+  -gcflags=-S ./internal/vm 2>&1 | grep -c 'CALL.*bytecode.Read'` gives 0;
+  one more `vm.th.` in each place of `run` made it 30-50% slower); new
+  `VM` fields go last; a change to a hot path is
   measured (GOMAXPROCS=1, user CPU time, best of 9 alternating runs, old
   against new).
 

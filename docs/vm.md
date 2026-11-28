@@ -139,23 +139,28 @@ defines class `Error` (data members `message`, `kind`, `trace`; constructor
 
 ### 4.1 State
 
-A VM holds:
+A VM holds a **thread** (`internal/vm/thread.go`), the state of the code
+it is running:
 
 - the **value stack**, a growing array of values (it starts with 1024
   entries and doubles when a call needs more);
 - the **frames**, one per active call (at most 10000: a deeper call raises
   `StackOverflowError`);
+- the **handlers** of the active `try` blocks and of the `for`-each loops
+  over generators (sections 4.9 and 4.14);
+
+and what all code of the program shares:
+
 - the **globals**, one value per global slot;
 - the **classes**, built from the image at start (section 4.7), with their
   static data members;
-- the **handlers** of the active `try` blocks and of the `for`-each loops
-  over generators (sections 4.9 and 4.14);
 - the **inline caches** of every function (section 4.10);
 - standard input, output and error, a random source and the start time
   (for the built-ins).
 
 Several VMs may run the same program image: everything a VM changes lives
-in the VM.
+in the VM. A VM has one thread for now; tasks (docs/future.md §16) will
+give it more, run one at a time.
 
 ### 4.2 Frames and the stack
 

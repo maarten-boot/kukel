@@ -310,13 +310,13 @@ func (vm *VM) sample(pc int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s.publish()
-	n := len(vm.frames)
+	n := len(vm.th.frames)
 	if n == 0 {
 		return
 	}
 	node, same := s.root, true
 	for i := range n {
-		f := &vm.frames[i]
+		f := &vm.th.frames[i]
 		at := vm.framePC(i)
 		if i == n-1 {
 			switch {

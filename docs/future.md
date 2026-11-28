@@ -2672,7 +2672,15 @@ small addition to that module made in the same step (15.8).
 *A proposal (2026-11-28, TODO.md Q121). Decided by the user: keep the Go
 VM; cooperative tasks; a module `task` first; an option for what happens
 when `main` returns. The register VM is a later, separate step. The open
-questions of 16.8 were all answered as proposed the same day.*
+questions of 16.8 were all answered as proposed the same day. Step 1
+of 16.4 built (2026-11-28).*
+
+*As built, step 1*: the value stack, `sp`, the frames, the try handlers
+and the generators of for-each loops (with `loopClosing`) are a `thread`
+(`internal/vm/thread.go`); the VM points to the running one (`vm.th`).
+`run` reads it into a local: `vm.th.` in each place made the function too
+big for Go to inline `bytecode.ReadU16` (30-50% slower); docs/checks.md
+now checks that. `genResult` and `genSP` stay in the VM until step 2.
 
 ### 16.1 Background
 
