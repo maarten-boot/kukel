@@ -15,6 +15,25 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.15.0 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.14: programs and
+`.kkc` files work unchanged.
+
+- `task::Chan::trysend(v)`: sends `v` if that need not wait (a task waits
+  in `recv`, or the channel has room) and gives `true`; else `false`, and
+  `v` is not sent. Q121, F-85.
+- `net::timedout(e)`: whether a caught exception is a `NetError` of a wait
+  that ran out of time (a connection's `timeout`, the timeout of
+  `connect`, a TLS handshake), rather than a broken connection or a
+  refusal. The error keeps its kind and message. Q121, F-86.
+- examples/tchat.kkl: a chat server over TCP with a task for each
+  connection, and no workers or callbacks: a hub task keeps who is there,
+  each member's outbox is a channel that a writer task sends to its
+  client, a client that does not read is dropped (`trysend`) and one idle
+  too long is told bye (`net::timedout`); `demo` runs the server and its
+  clients in one process. Q121.
+
 ## v1.14.1 (2026-11-29)
 
 Syntax version 12 and bytecode format 13, as in v1.14: programs and
