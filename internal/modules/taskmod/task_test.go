@@ -138,6 +138,16 @@ main() {
     task::spawn(fn() { for (local i = 0; i < 3; i++) { c->send(i * 10); task::pass(); } });
     for (local x in g(c)) println(x);
 }`, "0\n10\n20\n", 0},
+		{"trysend", `
+main() {
+    local b = task::chan(1), u = task::chan();
+    println(b->trysend(1), b->trysend(2), b->recv(), u->trysend(3));
+    local t = task::spawn(fn() { return u->recv(); });
+    task::pass();
+    println(u->trysend(4), t->join());
+    b->close();
+    try { b->trysend(5); } catch (e) { println(e->message); }
+}`, "true false 1 false\ntrue 4\ntask::Chan::trysend: the channel is closed\n", 0},
 		{"wait in a sort comparator", `
 main() {
     local c = task::chan();

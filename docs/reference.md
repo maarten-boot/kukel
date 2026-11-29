@@ -2215,6 +2215,7 @@ a free port, which `endpoint()` then shows. To listen, host `*` or nothing
 | `net::listen(address [, options])` | Listens on a `tcp://`, `unix://` or `tls://` address and gives a `net::Listener`; a `tls://` one needs the options `cert` and `key` (below). An address in use or not allowed is a `NetError` (`address already in use`, also for a socket file that is there already). A Unix socket file is removed when the listener is closed |
 | `net::udp(address)` | A `net::UDP` that sends and receives packets from the `udp://` address it is bound to (`"udp://127.0.0.1:0"`, or `"udp://*:5000"` to receive from every interface); or the same over a Unix datagram socket: `"unixgram:///path"` makes the socket file `path` (an existing one is a `NetError`, `address already in use`; `close` removes it), and `"unixgram://"` a socket without a file of its own, to send, to `"unixgram:///dev/log"` say (on Linux it gets an abstract address, `"unixgram://@a1b2c"`, which the receiver can answer). Windows has no Unix datagram sockets: there `unixgram://` is a `ValueError` |
 | `net::lookup(host)` | The addresses of a host name, as strings (`["192.0.2.10", "2001:db8::10"]`); a name that is not found is a `NetError`, `""` a `ValueError` |
+| `net::timedout(e)` | Whether `e`, a caught exception, is a `NetError` of a wait that ran out of time (a `timeout` of a connection, the timeout of `connect`, a TLS handshake), rather than a broken connection or a refusal. `false` for any other value |
 | `net::hostname()` | The name of this machine, as the system has it (`"mail"` or `"mail.example.com"`; what follows the first dot depends on the system), for instance for SMTP's `EHLO` |
 
 A `net::Conn` is one connection, both ways. Its reads and writes wait
@@ -2661,6 +2662,7 @@ take turns: the second waits until the first has its data.
 | `t->id()` | Its number: 0 for `main`, then 1, 2, ... in the order the tasks were made |
 | `t->name()` | The name of the function it runs (`main` for `main`) |
 | `c->send(v)` | Sends `v`: to a task waiting in `recv`, else into the channel if it has room, else waits until a task takes it. A `ValueError` on a closed channel (also for a sender waiting when it closes) |
+| `c->trysend(v)` | Sends `v` as `send` does if that need not wait (a task waits in `recv`, or the channel has room), and gives `true`; else `false`, and `v` is not sent. A `ValueError` on a closed channel |
 | `c->recv()` | The next value; waits for one. `nil` once the channel is closed and empty |
 | `c->close()` | No more values: the tasks waiting in `recv` get `nil`, and those waiting in `send` a `ValueError`. Values already in the channel can still be received. Closing again does nothing |
 | `c->closed()` | Whether the channel is closed |

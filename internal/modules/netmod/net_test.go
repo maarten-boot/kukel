@@ -101,26 +101,31 @@ main() {
     local l = net::listen("tcp://127.0.0.1:0");
     println(l->accept(0.05));
     local c = net::connect(l->endpoint())->timeout(0.05), s = l->accept(1);
-    try { c->read(); } catch (e) { println(e->kind, e->message); }
+    try { c->read(); } catch (e) { println(e->kind, e->message, net::timedout(e)); }
     s->write("pa");
     try { c->readline(); } catch (e) { println(e->message); }
-    try { c->readall(); } catch (e) { println(e->message); }
+    try { try { c->readall(); } catch (e) { throw e; } } catch (e) { println(e->message, net::timedout(e)); }
     s->write("rt\n");
     println(c->readline());
     c->timeout(nil);
     s->write("more");
     s->close();
     println(c->readall());
-    try { c->timeout(-1); } catch (e) { println(e->kind, e->message); }
+    try { c->timeout(-1); } catch (e) { println(e->kind, e->message, net::timedout(e)); }
     c->close(); l->close();
+    local port = l->endpoint();
+    try { net::connect(port, 5); } catch (e) { println(e->kind, net::timedout(e)); }
+    println(net::timedout(new Error("no data within 1 seconds", "NetError")), net::timedout(3));
 }`)
 	want := "nil\n" +
-		"NetError net::Conn::read: no data within 0.05 seconds\n" +
+		"NetError net::Conn::read: no data within 0.05 seconds true\n" +
 		"net::Conn::readline: no data within 0.05 seconds\n" +
-		"net::Conn::readall: no data within 0.05 seconds\n" +
+		"net::Conn::readall: no data within 0.05 seconds true\n" +
 		"part\n" +
 		"more\n" +
-		"ValueError net::Conn::timeout: -1 seconds is not a usable timeout\n"
+		"ValueError net::Conn::timeout: -1 seconds is not a usable timeout false\n" +
+		"NetError false\n" +
+		"false false\n"
 	if got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}

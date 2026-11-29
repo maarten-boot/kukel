@@ -57,6 +57,10 @@ var Chan = &native.Class{
 		"send": chanMethod("send", 1, 1, func(m *vm.VM, c *channel, a native.Args) (value.Value, error) {
 			return value.NilValue, c.send(m, a.V[0])
 		}),
+		"trysend": chanMethod("trysend", 1, 1, func(m *vm.VM, c *channel, a native.Args) (value.Value, error) {
+			ok, err := c.offer(m, "trysend", a.V[0])
+			return value.MakeBool(ok), err
+		}),
 		"recv":   chanMethod("recv", 0, 0, func(m *vm.VM, c *channel, a native.Args) (value.Value, error) { return c.recv(m) }),
 		"close":  chanMethod("close", 0, 0, func(m *vm.VM, c *channel, a native.Args) (value.Value, error) { c.close(m); return value.NilValue, nil }),
 		"closed": chanMethod("closed", 0, 0, func(m *vm.VM, c *channel, a native.Args) (value.Value, error) { return value.MakeBool(c.closed), nil }),
@@ -354,20 +358,8 @@ func (c *channel) send(m *vm.VM, x value.Value) error {
 	if _, err, ok := m.Resumed(); ok {
 		return err // taken (or the channel was closed, or the task cancelled)
 	}
-	if c.closed {
-		return value.Errorf(value.ValueError, "task::Chan::send: the channel is closed")
-	}
-	for len(c.recvq) > 0 {
-		w := c.recvq[0]
-		c.recvq[0] = waiter{}
-		c.recvq = c.recvq[1:]
-		if m.Wake(w.t, w.seq, w.delivered(x), nil) {
-			return nil
-		}
-	}
-	if len(c.buf) < c.cap {
-		c.buf = append(c.buf, x)
-		return nil
+	if ok, err := c.offer(m, "send", x); ok || err != nil {
+		return err
 	}
 	seq, err := m.Park()
 	if err != nil {
@@ -375,6 +367,28 @@ func (c *channel) send(m *vm.VM, x value.Value) error {
 	}
 	c.sendq = add(c.sendq, waiter{t: m.CurrentTask(), seq: seq, idx: -1, v: x})
 	return vm.ErrPark
+}
+
+// offer gives x to a waiting receiver, else puts it into the buffer, and
+// reports whether it could without waiting: Chan::trysend(x), and the
+// first part of send. A closed channel is a ValueError of method.
+func (c *channel) offer(m *vm.VM, method string, x value.Value) (bool, error) {
+	if c.closed {
+		return false, value.Errorf(value.ValueError, "task::Chan::%s: the channel is closed", method)
+	}
+	for len(c.recvq) > 0 {
+		w := c.recvq[0]
+		c.recvq[0] = waiter{}
+		c.recvq = c.recvq[1:]
+		if m.Wake(w.t, w.seq, w.delivered(x), nil) {
+			return true, nil
+		}
+	}
+	if len(c.buf) < c.cap {
+		c.buf = append(c.buf, x)
+		return true, nil
+	}
+	return false, nil
 }
 
 // recv is Chan::recv(): the next value, waiting for one; nil once the

@@ -146,6 +146,12 @@ func init() {
 			"listen":  listen,
 			"udp":     newUDP,
 			"lookup":  lookup,
+			"timedout": func(env value.Env, args []value.Value) (value.Value, error) {
+				if _, err := native.Check("net::timedout", args, 1, 1); err != nil {
+					return value.NilValue, err
+				}
+				return value.MakeBool(value.IsTimeout(args[0])), nil
+			},
 			"hostname": func(env value.Env, args []value.Value) (value.Value, error) {
 				a, err := native.Check("net::hostname", args, 0, 0)
 				if err != nil {
@@ -387,7 +393,7 @@ func connect(env value.Env, args []value.Value) (value.Value, error) {
 			return value.NilValue, env.Err()
 		}
 		if timedOut(err) {
-			return value.NilValue, a.Errorf(NetError, "%s: no connection within %s seconds", a.V[0].AsString(), seconds(d.Timeout))
+			return value.NilValue, value.TimedOut(a.Errorf(NetError, "%s: no connection within %s seconds", a.V[0].AsString(), seconds(d.Timeout)))
 		}
 		return value.NilValue, handshakeError(a, a.V[0].AsString()+": ", err)
 	}
@@ -586,7 +592,7 @@ func (c *conn) fill(a native.Args, env value.Env, deadline time.Time) error {
 	case env.Err() != nil:
 		return env.Err()
 	case timedOut(err):
-		return a.Errorf(NetError, "no data within %s seconds", seconds(c.timeout))
+		return value.TimedOut(a.Errorf(NetError, "no data within %s seconds", seconds(c.timeout)))
 	case err == io.EOF:
 		c.ended = true
 		return io.EOF
@@ -714,7 +720,7 @@ func (c *conn) put(a native.Args, env value.Env, s string) error {
 	case env.Err() != nil:
 		return env.Err()
 	case timedOut(err):
-		return a.Errorf(NetError, "the data could not be sent within %s seconds (part of it may have been)", seconds(c.timeout))
+		return value.TimedOut(a.Errorf(NetError, "the data could not be sent within %s seconds (part of it may have been)", seconds(c.timeout)))
 	}
 	return a.Errorf(NetError, "the connection is lost: %s", native.NetMessage(err))
 }

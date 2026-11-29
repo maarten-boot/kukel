@@ -1231,11 +1231,14 @@ func (vm *VM) wrap(err error) error {
 	if ex, ok := err.(*value.ExitError); ok {
 		return &RuntimeError{Kind: "Exit", Fatal: true, Exit: &ex.Code}
 	}
-	kind, msg := value.InternalError, err.Error()
+	kind, msg, timeout := value.InternalError, err.Error(), false
 	if ve, ok := err.(*value.Error); ok {
-		kind, msg = ve.Kind, ve.Msg
+		kind, msg, timeout = ve.Kind, ve.Msg, ve.Timeout
 	}
 	obj := value.NewObject(vm.errorClass)
+	if timeout {
+		value.MarkTimeout(obj.AsObject())
+	}
 	vm.setField(obj, "message", value.MakeString(msg))
 	vm.setField(obj, "kind", value.MakeString(kind))
 	return vm.throwValue(obj)

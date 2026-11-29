@@ -2969,10 +2969,20 @@ spawned and joined take 1.8 s and 1.4 GB instead of 2.5 s and 3.2 GB.
   checks `outbox->len() < outbox->cap()` before `send`. A
   `ch->trysend(v)` that gives false instead of waiting (proposed), or
   sends in `task::alt` (Go's `select` with send cases)?
+  *Answered (2026-11-29): as proposed; built (`task::Chan::trysend`,
+  tchat uses it).*
 - **F-86** (from examples/tchat.kkl) A timeout of a read is a `NetError`
   that only its message (`no data within 5 seconds`) tells apart from a
   broken connection. Its own kind, `TimeoutError` (proposed), or a field
   of the error?
+  *Answered (2026-11-29): neither, as it turned out: error kinds are part
+  of what v1 keeps (compatibility.md), so a new kind would break programs
+  that catch timeouts as `NetError`; and a new data member of `Error`
+  would stop programs whose `Error` subclasses declare one of that name
+  from compiling. The user chose `net::timedout(e)`: the timeout is
+  marked inside the `Error` object (its `State`, unused by `Error`), so
+  nothing a program has changes. Built; tchat uses it.*
 - **F-87** (from examples/tchat.kkl) The keywords `spawn`, `chan` and
   `alt` of 16.2: not now (proposed): the module's calls read well, and
   the awkward parts (F-85, F-86) are not syntax.
+  *Answered (2026-11-29): as proposed.*

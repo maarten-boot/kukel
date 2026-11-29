@@ -335,11 +335,11 @@ main(args) {
 
     c = net::connect(silent, 5)->timeout(0.2);
     c->readline();
-    try { c->starttls("localhost", {"ca": CA}); } catch (e) { println(e->kind, e->message); }
+    try { c->starttls("localhost", {"ca": CA}); } catch (e) { println(e->kind, e->message, net::timedout(e)); }
 
     c = net::connect(honest, 5)->timeout(5);
     c->readline(); c->write("STARTTLS\r\n"); c->readline();
-    try { c->starttls("example.com", {"ca": CA}); } catch (e) { println(e->kind, e->message); }
+    try { c->starttls("example.com", {"ca": CA}); } catch (e) { println(e->kind, e->message, net::timedout(e)); }
     try { c->starttls(""); } catch (e) { println(e->kind, e->message); }
 }`), injecting, plain, silent, honest)
 	want := "220 go ahead\n" +
@@ -347,8 +347,8 @@ main(args) {
 		"true\n" +
 		"NetError net::Conn::starttls: TLS handshake failed: the other side does not speak TLS\n" +
 		"true\n" +
-		"NetError net::Conn::starttls: no TLS handshake within 0.2 seconds (the connection is closed)\n" +
-		"NetError net::Conn::starttls: TLS handshake failed: certificate is valid for localhost, not example.com\n" +
+		"NetError net::Conn::starttls: no TLS handshake within 0.2 seconds (the connection is closed) true\n" +
+		"NetError net::Conn::starttls: TLS handshake failed: certificate is valid for localhost, not example.com false\n" +
 		"ValueError net::Conn::starttls: the connection is closed\n"
 	if got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)

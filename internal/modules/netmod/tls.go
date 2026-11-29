@@ -207,7 +207,7 @@ func starttls(a native.Args, env value.Env, c *conn) (value.Value, error) {
 		case env.Err() != nil:
 			return value.NilValue, env.Err()
 		case timedOut(err) || errors.Is(err, context.DeadlineExceeded):
-			return value.NilValue, a.Errorf(NetError, "no TLS handshake within %s seconds (the connection is closed)", seconds(c.timeout))
+			return value.NilValue, value.TimedOut(a.Errorf(NetError, "no TLS handshake within %s seconds (the connection is closed)", seconds(c.timeout)))
 		}
 		return value.NilValue, handshakeError(a, "", err)
 	}

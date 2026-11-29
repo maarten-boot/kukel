@@ -10,9 +10,37 @@ import (
 type Error struct {
 	Kind string
 	Msg  string
+
+	// Timeout: a wait that ran out of time (net::timedout tells it).
+	Timeout bool
 }
 
 func (e *Error) Error() string { return e.Msg }
+
+// TimedOut marks err (an *Error) as a wait that ran out of time, and
+// gives it.
+func TimedOut(err error) error {
+	if e, ok := err.(*Error); ok {
+		e.Timeout = true
+	}
+	return err
+}
+
+// timeoutMark is the State of an Error object made from an *Error with
+// Timeout (Error objects have no State of their own).
+type timeoutMark struct{}
+
+// MarkTimeout marks o, an Error object, as a wait that ran out of time.
+func MarkTimeout(o *ObjectObj) { o.State = timeoutMark{} }
+
+// IsTimeout reports whether v is an Error object marked by MarkTimeout.
+func IsTimeout(v Value) bool {
+	if v.Kind() != Object {
+		return false
+	}
+	_, ok := v.AsObject().State.(timeoutMark)
+	return ok
+}
 
 // Runtime error kinds.
 const (
