@@ -507,10 +507,14 @@ call it waits in, as a Go function's wait shows on the line that waits
 
 The samples go into a call tree: a node is a function at a line, under
 its caller's node, and has the time and count of the samples that ended
-there. A sample walks the tree from its interpreter's root; the frames
+there. A sample walks the tree from its interpreter's root, or, in a
+task, from a root of the interpreter's tasks that run the same function
+(so that the pprof format can give each sample its task, as the label
+`task`); the frames
 that are as at the sample before (the same function at the same
 instruction) keep their nodes, so a stack seen before costs neither memory
-nor a lookup per frame, and deep recursion does not copy its stack. The
+nor a lookup per frame (after a switch to another task, the walk starts
+again), and deep recursion does not copy its stack. The
 pprof format gets the stacks back from the tree (`Profiler.Samples`), the
 text report reads the tree itself (a function's total is the time under
 its outermost nodes on each path).

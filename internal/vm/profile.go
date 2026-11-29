@@ -44,6 +44,7 @@ type Profiler struct {
 	start    time.Time             // when the first interpreter started
 	end      time.Time             // when the last one paused or stopped
 	tasks    map[taskKey]*TaskTime // the time of the tasks (module task), by the function they run
+	taskRoot map[taskKey]*profNode // the call trees of the tasks of an interpreter, by the function they run
 }
 
 // taskKey groups the tasks of an interpreter by the function they run
@@ -67,6 +68,7 @@ type profNode struct {
 	fn     *bytecode.Function
 	line   int
 	interp string
+	task   string // the function its task runs ("main"); "" outside tasks
 	time   time.Duration
 	count  int64
 }
@@ -83,7 +85,8 @@ func NewProfiler(interval time.Duration, cpu bool) *Profiler {
 		interval = time.Millisecond
 	}
 	return &Profiler{Interval: interval, CPU: cpu, roots: map[string]*profNode{}, nodes: map[nodeKey]*profNode{},
-		calls: map[Calls]int64{}, running: map[*profState]bool{}, tasks: map[taskKey]*TaskTime{}}
+		calls: map[Calls]int64{}, running: map[*profState]bool{}, tasks: map[taskKey]*TaskTime{},
+		taskRoot: map[taskKey]*profNode{}}
 }
 
 // profState is the profiling of one interpreter.
@@ -96,6 +99,7 @@ type profState struct {
 	pending time.Duration        // running time before the last PauseProfile, not in a sample yet
 	waited  atomic.Int64         // nanoseconds spent waiting in Go functions since the sample before (CPU)
 	path    []pathStep           // the stack of the sample before, to find its nodes again
+	task    *Task                // whose stack path is
 	funcs   []*bytecode.Function // the program's Init and Funcs: counts[i] counts the calls of funcs[i]
 	counts  []int64
 	calls   map[*bytecode.Function]int64 // calls of other functions (of programs linked later)
@@ -330,7 +334,11 @@ func (vm *VM) sample(pc int) {
 	if n == 0 {
 		return
 	}
-	node, same := s.root, true
+	node, same := s.root, vm.th.task == s.task
+	if t := vm.th.task; t != nil {
+		node = p.taskTree(s, t.name)
+	}
+	s.task = vm.th.task
 	for i := range n {
 		f := &vm.th.frames[i]
 		at := vm.framePC(i)
@@ -354,7 +362,7 @@ func (vm *VM) sample(pc int) {
 		k := nodeKey{node, f.fn, f.fn.LineAt(at)}
 		child := p.nodes[k]
 		if child == nil {
-			child = &profNode{parent: node, fn: f.fn, line: k.line, interp: s.name}
+			child = &profNode{parent: node, fn: f.fn, line: k.line, interp: s.name, task: node.task}
 			p.nodes[k] = child
 			p.order = append(p.order, child)
 		}
@@ -382,6 +390,20 @@ func (vm *VM) sample(pc int) {
 	p.nSamples++
 }
 
+// taskTree gives the root of the call tree of the tasks of s that run the
+// function name, so that their samples keep their task (the label task of
+// pprof). It is a root of its own, next to the interpreter's.
+func (p *Profiler) taskTree(s *profState, name string) *profNode {
+	k := taskKey{s.name, name}
+	r := p.taskRoot[k]
+	if r == nil {
+		r = &profNode{interp: s.name, task: name}
+		p.taskRoot[k] = r
+		p.order = append(p.order, r)
+	}
+	return r
+}
+
 // Tasks gives the time of the tasks by interpreter and the function they
 // run, the most first; nil for a program without tasks.
 func (p *Profiler) Tasks() []TaskTime {
@@ -399,11 +421,13 @@ func (p *Profiler) Tasks() []TaskTime {
 
 // Node is a node of the call tree of the samples: the function Func at
 // line Line, called from node Parent (an index into the nodes). A root
-// (Parent -1, Func nil) is an interpreter. Time and Count are of the
-// samples whose stack ended at the node.
+// (Parent -1, Func nil) is an interpreter, or the tasks of one that run one
+// function. Task is that function ("main" for main; "" outside tasks).
+// Time and Count are of the samples whose stack ended at the node.
 type Node struct {
 	Parent int
 	Interp string
+	Task   string
 	Func   *bytecode.Function
 	Line   int
 	Time   time.Duration
@@ -423,16 +447,18 @@ func (p *Profiler) Tree() []Node {
 		if n.parent != nil {
 			parent = index[n.parent]
 		}
-		out[i] = Node{Parent: parent, Interp: n.interp, Func: n.fn, Line: n.line, Time: n.time, Count: n.count}
+		out[i] = Node{Parent: parent, Interp: n.interp, Task: n.task, Func: n.fn, Line: n.line, Time: n.time, Count: n.count}
 	}
 	return out
 }
 
 // Sample is the time of one call stack: the interpreter (as Interp names
-// it), its frames outermost first, and the time (and the number of
+// it), the function its task runs (Task: "main" for main, "" outside
+// tasks), its frames outermost first, and the time (and the number of
 // samples) that ended there.
 type Sample struct {
 	Interp string
+	Task   string
 	Stack  []ProfFrame
 	Time   time.Duration
 	Count  int64
@@ -457,7 +483,7 @@ func (p *Profiler) Samples() []Sample {
 			stack = append(stack, ProfFrame{tree[j].Func, tree[j].Line})
 		}
 		slices.Reverse(stack)
-		out = append(out, Sample{Interp: n.Interp, Stack: stack, Time: n.Time, Count: n.Count})
+		out = append(out, Sample{Interp: n.Interp, Task: n.Task, Stack: stack, Time: n.Time, Count: n.Count})
 	}
 	return out
 }

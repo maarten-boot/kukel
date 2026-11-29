@@ -355,7 +355,10 @@ Built-ins and Go functions, by calls:
   ran between two samples is not seen). A time in which every task waits
   (for time, input, the network, ...) shows, as other waits do, on the
   line of the task that was waiting for what came; with `-cpu` it is left
-  out.
+  out. In the `-pprof` file each sample has the label `task`, the function
+  its task runs (`main` for `main`), so that `go tool pprof -tagfocus
+  task=serve` shows the tasks that run `serve` only, and `-tags` the time
+  of each.
 - The report also comes when the program fails or calls `exit`; the exit
   code is the program's. On Ctrl-C (SIGINT) the program is stopped (its
   workers too), the report (and the `-pprof` file) is written, and kukel

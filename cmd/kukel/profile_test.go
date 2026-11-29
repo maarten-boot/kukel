@@ -113,6 +113,9 @@ func TestProfile(t *testing.T) {
 	for _, s := range prof.Sample {
 		wall += s.Value[1]
 		interps[s.Label["interpreter"][0]] = true
+		if task, ok := s.Label["task"]; ok {
+			t.Errorf("a program without tasks: a sample has the label task %v", task)
+		}
 		if root := s.Location[len(s.Location)-1].Line[0].Function.Name; root != "["+s.Label["interpreter"][0]+"]" {
 			t.Errorf("a sample's stack starts with %s", root)
 		}
@@ -146,6 +149,60 @@ func TestProfile(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{"profile", "p.kkc"}, nil, &out, &errOut); code != 2 || !strings.Contains(errOut.String(), "p.kkc is a compiled program") {
 		t.Errorf("p.kkc: exit %d, %q", code, errOut.String())
+	}
+}
+
+// kukel profile -pprof with tasks: each sample has the label task, the
+// function its task runs ("main" for main, also before the first spawn), and
+// its stack starts with that function; here main and the task run the same
+// function, which only the label tells apart.
+func TestProfileTaskLabel(t *testing.T) {
+	t.Chdir(t.TempDir())
+	os.WriteFile("p.kkl", []byte(`use task;
+
+spin(n) {
+    local s = 0;
+    for (local i = 0; i < n; i++) {
+        s += i;
+        if (i % 1000 == 0) task::pass();
+    }
+    return s;
+}
+
+main() {
+    spin(1000000);
+    local t = task::spawn(spin, 2000000);
+    spin(2000000);
+    println(t->join());
+}
+`), 0o644)
+	var out, errOut bytes.Buffer
+	if code := run([]string{"profile", "-o", "r.txt", "-pprof", "p.pb.gz", "p.kkl"}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d, %s", code, errOut.String())
+	}
+	f, err := os.Open("p.pb.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof, err := profile.Parse(f)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	times := map[string]int64{}
+	for _, s := range prof.Sample {
+		task := s.Label["task"]
+		if len(task) != 1 {
+			t.Fatalf("a sample without one label task: %v", s.Label)
+		}
+		outer := s.Location[len(s.Location)-1].Line[0].Function.Name
+		if outer != task[0] {
+			t.Errorf("a sample of task %s starts in %s", task[0], outer)
+		}
+		times[task[0]] += s.Value[1]
+	}
+	if len(times) != 2 || times["main"] == 0 || times["spin"] == 0 {
+		t.Errorf("the time by task: %v", times)
 	}
 }
 

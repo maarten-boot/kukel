@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"cmp"
 	"io"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,8 @@ import (
 // and first line, so that pprof can show the source), a location per line
 // of it, and per sample the number of samples and the time (wall or cpu,
 // in nanoseconds). Each sample has the label "interpreter" ("main",
-// "worker 1: f"); with workers, each stack starts with a frame named after
+// "worker 1: f"), and in an interpreter that ran tasks (module task) the
+// label "task", the function its task runs ("main" for main); with workers, each stack starts with a frame named after
 // its interpreter, so that a flame graph shows them apart.
 func Pprof(w io.Writer, p *vm.Profiler) error {
 	samples := p.Samples()
@@ -86,6 +88,12 @@ func Pprof(w io.Writer, p *vm.Profiler) error {
 		}
 		return l
 	}
+	tasks := map[string]bool{} // the interpreters that ran tasks
+	for _, s := range samples {
+		if s.Task != "" {
+			tasks[s.Interp] = true
+		}
+	}
 	for _, s := range samples {
 		var stack []*profile.Location // the innermost frame first, as pprof has it
 		for i := len(s.Stack) - 1; i >= 0; i-- {
@@ -94,10 +102,15 @@ func Pprof(w io.Writer, p *vm.Profiler) error {
 		if mark {
 			stack = append(stack, root(s.Interp))
 		}
+		label := map[string][]string{"interpreter": {s.Interp}}
+		if tasks[s.Interp] {
+			// main's samples before the first task::spawn have no task
+			label["task"] = []string{cmp.Or(s.Task, "main")}
+		}
 		prof.Sample = append(prof.Sample, &profile.Sample{
 			Location: stack,
 			Value:    []int64{s.Count, s.Time.Nanoseconds()},
-			Label:    map[string][]string{"interpreter": {s.Interp}},
+			Label:    label,
 		})
 	}
 	if err := prof.CheckValid(); err != nil {

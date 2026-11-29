@@ -2766,6 +2766,13 @@ while the client waits, as before). Left, and to stay: `tk`'s dialogs,
 which run Tk's own loop on the process's main thread, the
 interpreter's.
 
+*The pprof label `task`* (2026-11-29, branch `pprof-task-label`): each
+sample of `kukel profile -pprof` (and `WritePprof`) in an interpreter that
+ran tasks has the label `task`, the function its task runs (`main` for
+`main`, also before the first spawn), for `go tool pprof -tagfocus` and
+`-tags`. The profiler's call tree has a root per interpreter and function
+of its tasks, so the label costs nothing per frame.
+
 ### 16.1 Background
 
 Compared with Dis (Inferno): Dis is a memory-to-memory machine with typed
