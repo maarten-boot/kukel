@@ -349,6 +349,13 @@ Built-ins and Go functions, by calls:
   (the list gives that too). A worker still running when the report is
   written has its calls counted up to its latest sample; the report says
   so. Event handlers show under the `events::run()` that runs them.
+- Tasks (module `task`): a sample is of the task that runs, and a list
+  gives the time of the tasks by the function they run (`main` for the
+  program's `main`), with how many of them the samples saw (a task that
+  ran between two samples is not seen). A time in which every task waits
+  (for time, input, the network, ...) shows, as other waits do, on the
+  line of the task that was waiting for what came; with `-cpu` it is left
+  out.
 - The report also comes when the program fails or calls `exit`; the exit
   code is the program's. On Ctrl-C (SIGINT) the program is stopped (its
   workers too), the report (and the `-pprof` file) is written, and kukel

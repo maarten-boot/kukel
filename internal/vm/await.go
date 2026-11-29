@@ -56,10 +56,13 @@ type awaited struct {
 }
 
 // completed hands the end of an fn to its task (on the VM's goroutine),
-// and lets the tasks that waited for its resource try again.
-func (vm *VM) completed(a awaited) {
+// and lets the tasks that waited for its resource try again. It gives the
+// task, or nil if it no longer waited for it.
+func (vm *VM) completed(a awaited) (woken *Task) {
 	vm.sched.pending--
-	if !vm.Wake(a.t, a.seq, a.v, a.err) && a.err == nil && a.drop != nil {
+	if vm.Wake(a.t, a.seq, a.v, a.err) {
+		woken = a.t
+	} else if a.err == nil && a.drop != nil {
 		a.drop(a.v) // the task was cancelled meanwhile
 	}
 	if a.busy != nil {
@@ -68,6 +71,7 @@ func (vm *VM) completed(a awaited) {
 			vm.Wake(w.t, w.seq, value.NilValue, native.ErrFreed)
 		}
 	}
+	return woken
 }
 
 // poll takes the ends of fns that have come, without waiting.
@@ -98,13 +102,39 @@ func (vm *VM) idle() error {
 		expired = t.C
 	}
 	vm.flush()
+	start := time.Now()
+	var woken *Task
 	select {
 	case a := <-vm.async:
-		vm.completed(a)
+		woken = vm.completed(a)
 	case <-expired:
-		vm.fireTimers()
+		woken = vm.fireTimers()
 	case <-vm.Done():
 		return vm.Err()
 	}
+	if vm.prof != nil {
+		vm.idleProfile(woken, time.Since(start))
+	}
 	return nil
+}
+
+// idleProfile accounts for d, a time in which every task waited: with CPU
+// it is left out of the next sample, as a wait of a Go function is
+// (WaitStart); else it is a sample on the stack of the task the wait was
+// for (woken), at the call it waits in, as a Go function's wait shows on
+// the line that waits; main's stack when none was.
+func (vm *VM) idleProfile(woken *Task, d time.Duration) {
+	s := vm.prof
+	if s.p.CPU {
+		s.waited.Add(int64(d))
+		return
+	}
+	th := vm.sched.main.th
+	if woken != nil && woken.th != nil && len(woken.th.frames) > 0 {
+		th = woken.th
+	}
+	prev := vm.th
+	vm.th = th
+	vm.sample(pcTop)
+	vm.th = prev
 }

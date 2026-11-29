@@ -496,6 +496,15 @@ sampler that runs late (with `GOMAXPROCS=1` it waits for the VM's
 goroutine to be preempted, about every 20 ms) gives fewer samples but the
 same times.
 
+With tasks (section 4.15), a sample is of the thread that runs; the
+Profiler also adds its time to the tasks of that interpreter by the
+function they run (`Profiler.Tasks`, a list in the report). When the
+scheduler waits because every task waits (`idle`), that time is a wait
+as well: with `CPU` it is left out of the next sample; else it is a
+sample on the stack of the task the wait was for (the one woken), at the
+call it waits in, as a Go function's wait shows on the line that waits
+(`idleProfile`).
+
 The samples go into a call tree: a node is a function at a line, under
 its caller's node, and has the time and count of the samples that ended
 there. A sample walks the tree from its interpreter's root; the frames

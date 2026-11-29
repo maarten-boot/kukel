@@ -3,6 +3,7 @@ package taskmod_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"slices"
@@ -438,5 +439,68 @@ main() {
 				t.Errorf("%v:\n%q\nwant\n%q", err, out, tt.want)
 			}
 		})
+	}
+}
+
+// The profiler with tasks: a time in which every task waits (here, the
+// task's time::sleep, with main in join) shows on the line that waits for
+// wall time, and is left out with CPU (it was counted as running time).
+func TestProfileTasks(t *testing.T) {
+	src := `use task;
+use time;
+busy(n) {
+    local s = 0;
+    for (local i = 0; i < n; i++) s += i;
+    return s;
+}
+sleeper() {
+    busy(100000);
+    time::sleep(0.3);
+    return busy(100000);
+}
+main() {
+    task::spawn(sleeper)->join();
+}
+`
+	p, err := kukel.CompileSource("p.kkl", src, kukel.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := func(cpu bool) string {
+		prof := kukel.NewProfile(kukel.ProfileOptions{CPU: cpu})
+		in, err := kukel.New(p, kukel.Options{Profile: prof})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := in.Run(); err != nil {
+			t.Fatal(err)
+		}
+		in.Close()
+		var b strings.Builder
+		prof.WriteReport(&b)
+		return b.String()
+	}
+	total := func(r string) float64 { // "0.305 s in 5 samples, ..."
+		var s float64
+		fmt.Sscanf(r, "%f s in", &s)
+		return s
+	}
+	lineTime := func(r, text string) float64 { // "    0.301 s  98.5%  p.kkl:10  time::sleep(0.3);"
+		for _, l := range strings.Split(r, "\n") {
+			if strings.HasSuffix(l, text) {
+				var s float64
+				fmt.Sscanf(strings.TrimSpace(l), "%f s", &s)
+				return s
+			}
+		}
+		return -1
+	}
+	if r := report(false); total(r) < 0.29 || lineTime(r, "time::sleep(0.3);") < 0.28 {
+		t.Errorf("wall time: the sleep should show on its line:\n%s", r)
+	} else if lineTime(r, "1  sleeper") < 0.28 || !strings.Contains(r, "\nTasks, by the function they run") {
+		t.Errorf("wall time: the task sleeper should have the time:\n%s", r)
+	}
+	if r := report(true); lineTime(r, "time::sleep(0.3);") > 0.1 { // (the busy loops' time depends on the machine)
+		t.Errorf("CPU: the sleep should be left out:\n%s", r)
 	}
 }

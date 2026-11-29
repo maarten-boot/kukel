@@ -65,6 +65,7 @@ type Task struct {
 	wakeV    value.Value //
 	wakeErr  error       //
 	cancel   bool        // Cancel asked; its next wait gives a CancelledError
+	sampled  bool        // the profiler counted it (Profiler.Tasks)
 	waitsAll bool        // main waits in task::wait() for all other tasks
 
 	// Obj is the Kukel object of the task (set by the module task).
@@ -450,14 +451,18 @@ func (vm *VM) deadlock() error {
 	return value.Errorf("DeadlockError", "all tasks wait, and nothing can wake them (%d besides main)", s.live)
 }
 
-// fireTimers wakes the tasks whose time has come.
-func (vm *VM) fireTimers() {
+// fireTimers wakes the tasks whose time has come, and gives the first it
+// woke (nil if none still waited).
+func (vm *VM) fireTimers() (first *Task) {
 	s := vm.sched
 	now := time.Now()
 	for len(s.timers) > 0 && !s.timers[0].at.After(now) {
 		tm := heap.Pop(&s.timers).(timer)
-		vm.Wake(tm.t, tm.seq, tm.v, nil)
+		if vm.Wake(tm.t, tm.seq, tm.v, nil) && first == nil {
+			first = tm.t
+		}
 	}
+	return first
 }
 
 // flush writes out buffered output before the VM waits, as the waits of

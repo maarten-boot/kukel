@@ -144,6 +144,23 @@ func Report(w io.Writer, p *vm.Profiler, src Source) error {
 		fmt.Fprintf(b, "%s still runs: its calls are counted up to its latest sample.\n", n)
 	}
 
+	// Tasks (module task), by the function they run.
+	if tasks := p.Tasks(); len(tasks) > 0 {
+		fmt.Fprintln(b, "\nTasks, by the function they run (main: the program's main):")
+		fmt.Fprintln(b, "       time      %  tasks  function")
+		for i, t := range tasks {
+			if i == MaxFunctions {
+				fmt.Fprintf(b, "  ... %d more\n", len(tasks)-i)
+				break
+			}
+			where := ""
+			if mark {
+				where = " [" + t.Interp + "]"
+			}
+			fmt.Fprintf(b, "  %9s %6s  %5d  %s%s\n", seconds(t.Time), percent(t.Time, total), t.Tasks, t.Name, where)
+		}
+	}
+
 	// Functions.
 	list := make([]*fnRow, 0, len(rows))
 	for _, r := range rows {

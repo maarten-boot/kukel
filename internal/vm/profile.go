@@ -1,8 +1,10 @@
 package vm
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,8 +41,22 @@ type Profiler struct {
 	total    time.Duration // the time of the samples
 	elapsed  time.Duration // the wall time between the samples (with CPU, also what was left out)
 	nSamples int64
-	start    time.Time // when the first interpreter started
-	end      time.Time // when the last one paused or stopped
+	start    time.Time             // when the first interpreter started
+	end      time.Time             // when the last one paused or stopped
+	tasks    map[taskKey]*TaskTime // the time of the tasks (module task), by the function they run
+}
+
+// taskKey groups the tasks of an interpreter by the function they run
+// ("main" for main).
+type taskKey struct{ interp, name string }
+
+// TaskTime is the time of the samples of the tasks of an interpreter that
+// run one function (Name; "main" for the program's main), and how many
+// such tasks the samples saw.
+type TaskTime struct {
+	Interp, Name string
+	Tasks        int
+	Time         time.Duration
 }
 
 // profNode is a node of the call tree: a function at a line, called from
@@ -67,7 +83,7 @@ func NewProfiler(interval time.Duration, cpu bool) *Profiler {
 		interval = time.Millisecond
 	}
 	return &Profiler{Interval: interval, CPU: cpu, roots: map[string]*profNode{}, nodes: map[nodeKey]*profNode{},
-		calls: map[Calls]int64{}, running: map[*profState]bool{}}
+		calls: map[Calls]int64{}, running: map[*profState]bool{}, tasks: map[taskKey]*TaskTime{}}
 }
 
 // profState is the profiling of one interpreter.
@@ -346,11 +362,39 @@ func (vm *VM) sample(pc int) {
 		s.path = append(s.path, pathStep{f.fn, at, node})
 	}
 	s.path = s.path[:n]
+	if t := vm.th.task; t != nil {
+		k := taskKey{s.name, t.name}
+		tt := p.tasks[k]
+		if tt == nil {
+			tt = &TaskTime{Interp: s.name, Name: t.name}
+			p.tasks[k] = tt
+		}
+		if !t.sampled {
+			t.sampled = true
+			tt.Tasks++
+		}
+		tt.Time += weight
+	}
 	node.time += weight
 	node.count++
 	p.total += weight
 	p.elapsed += elapsed
 	p.nSamples++
+}
+
+// Tasks gives the time of the tasks by interpreter and the function they
+// run, the most first; nil for a program without tasks.
+func (p *Profiler) Tasks() []TaskTime {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []TaskTime
+	for _, t := range p.tasks {
+		out = append(out, *t)
+	}
+	slices.SortFunc(out, func(a, b TaskTime) int {
+		return cmp.Or(cmp.Compare(b.Time, a.Time), strings.Compare(a.Interp, b.Interp), strings.Compare(a.Name, b.Name))
+	})
+	return out
 }
 
 // Node is a node of the call tree of the samples: the function Func at
