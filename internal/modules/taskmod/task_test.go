@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -503,4 +504,104 @@ main() {
 	if r := report(true); lineTime(r, "time::sleep(0.3);") > 0.1 { // (the busy loops' time depends on the machine)
 		t.Errorf("CPU: the sleep should be left out:\n%s", r)
 	}
+}
+
+// The waits that held up all tasks until v1.11: a file's lock, opening a
+// FIFO, zmq::poll, term::key and a p9 client; each lets a ticker task run.
+func TestLastWaitsLetOthersRun(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	ticker := `
+ticking(f) {
+    local ticks = 0, done = false;
+    local t = task::spawn(fn() { while (!done) { ticks++; task::sleep(0.005); } });
+    local r = f();
+    done = true;
+    t->join();
+    return [r, ticks > 3];
+}
+`
+	tests := []struct {
+		name, src, want string
+		uses            []string
+		stdin           func() io.Reader
+		unix            bool
+	}{
+		{"lock", ticker + `
+main() {
+    local a = fs::open("l.txt", "w"), b = fs::open("l.txt", "w");
+    a->lock();
+    task::spawn(fn() { time::sleep(0.1); a->unlock(); });
+    println(ticking(fn() { return b->lock(); }));
+}`, "[true, true]\n", []string{"fs", "time"}, nil, true},
+		{"fifo", ticker + `
+main() {
+    proc::run(["mkfifo", "f.fifo"]);
+    task::spawn(fn() { time::sleep(0.1); local w = fs::open("f.fifo", "w"); w->write("through\n"); w->close(); });
+    println(ticking(fn() { local r = fs::open("f.fifo"); local l = r->readline(); r->close(); return l; }));
+}`, "[\"through\", true]\n", []string{"fs", "time", "proc"}, nil, true},
+		{"zmq poll", ticker + `
+main() {
+    local pull = new zmq::Socket("PULL");
+    pull->bind("tcp://127.0.0.1:0");
+    task::spawn(fn() {
+        local push = new zmq::Socket("PUSH");
+        push->connect(pull->endpoint());
+        time::sleep(0.1);
+        push->send("polled");
+        push->close();
+    });
+    println(ticking(fn() { return zmq::poll([pull], 5)->receive(); }));
+    pull->close();
+}`, "[\"polled\", true]\n", []string{"zmq", "time"}, nil, false},
+		{"term key", ticker + `
+main() { println(ticking(fn() { return term::key(); })); }`, "[\"x\", true]\n", []string{"term"}, func() io.Reader { return slowReader("x", 100*time.Millisecond) }, false},
+		{"p9 client", ticker + `
+server() {
+    local t = new p9::Tree();
+    t->file("/motd", "hello\n");
+    local s = p9::serve(t, "tcp://127.0.0.1:0");
+    worker::send(s->endpoint());
+    worker::receive();
+    s->close();
+}
+main() {
+    local w = worker::start(server);
+    local addr = w->receive();
+    println(ticking(fn() { local c = p9::dial(addr); time::sleep(0.05); local m = c->read("/motd"); c->close(); return m; }));
+    w->send("stop");
+    w->wait();
+}`, "[\"hello\\n\", true]\n", []string{"p9", "worker", "time"}, nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.unix && runtime.GOOS == "windows" {
+				t.Skip("unix only")
+			}
+			for _, u := range tt.uses {
+				if u != "proc" && !slices.Contains(kukel.StandardModules(), u) {
+					t.Skipf("no module %s in this kukel", u)
+				}
+			}
+			var stdin io.Reader
+			if tt.stdin != nil {
+				stdin = tt.stdin()
+			}
+			out, err := runWith(t, tt.src, stdin, tt.uses...)
+			if err != nil || out != tt.want {
+				t.Errorf("%v:\n%q\nwant\n%q", err, out, tt.want)
+			}
+		})
+	}
+}
+
+// slowReader gives s after d (as a person typing would).
+func slowReader(s string, d time.Duration) io.Reader {
+	r, w := io.Pipe()
+	go func() {
+		time.Sleep(d)
+		w.Write([]byte(s))
+		w.Close()
+	}()
+	return r
 }

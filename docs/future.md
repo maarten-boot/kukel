@@ -2753,6 +2753,19 @@ process's main thread), a file's `lock` and opening a FIFO, `p9`, and
 `kukel profile -cpu` still counts a task's wait on a goroutine as running
 time.
 
+*As built, step 4, part 3* (2026-11-29, branch `blocking-waits`; the
+profiler's part was done before, in v1.11): `zmq::poll` (its sockets are
+marked while a task waits in it, so a `receive` or another poll on them
+is refused), `term::key` (the wait for a key's first byte; the bytes of an
+escape sequence that follow at once are read as before; a byte read for a
+cancelled task starts the next key), a file's `lock` (the tries on a
+goroutine; other methods of the file are refused meanwhile), opening a
+FIFO, and a `p9` client's calls in a program without trees of its own
+(with trees, their functions must run on the interpreter's goroutine
+while the client waits, as before). Left, and to stay: `tk`'s dialogs,
+which run Tk's own loop on the process's main thread, the
+interpreter's.
+
 ### 16.1 Background
 
 Compared with Dis (Inferno): Dis is a memory-to-memory machine with typed

@@ -55,6 +55,7 @@ type node struct {
 }
 
 func newTree(l *local) *tree {
+	l.trees++
 	t := &tree{local: l}
 	t.root = t.newNode("/", true)
 	return t
@@ -460,6 +461,7 @@ type local struct {
 	mu     sync.Mutex
 	jobs   []*job
 	signal chan struct{} // capacity 1: a job was added
+	trees  int           // made in this interpreter: their functions run while a client waits (client.do)
 }
 
 type localKey struct{}

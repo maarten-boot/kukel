@@ -11,7 +11,6 @@ import (
 	"os"
 	"sort"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/maarten-boot/kukel/internal/modules/fsmod"
@@ -43,11 +42,11 @@ func init() {
 			return value.MakeString(c.r.version()), nil
 		}),
 		"readdir": clientPathMethod("readdir", 1, func(a native.Args, c *client, p string) (value.Value, error) {
-			var es []entry
-			err := c.do(func() (err error) { es, err = c.r.readdir(p); return })
+			v, err := c.do(func() (any, error) { return c.r.readdir(p) }, nil)
 			if err != nil {
 				return value.NilValue, c.fail(a, p, err)
 			}
+			es := v.([]entry)
 			sort.Slice(es, func(i, j int) bool { return es[i].name < es[j].name })
 			out := make([]value.Value, len(es))
 			for i, e := range es {
@@ -56,14 +55,14 @@ func init() {
 			return value.MakeVector(out), nil
 		}),
 		"stat": clientPathMethod("stat", 1, func(a native.Args, c *client, p string) (value.Value, error) {
-			var e entry
-			if err := c.do(func() (err error) { e, err = c.r.stat(p); return }); err != nil {
+			v, err := c.do(func() (any, error) { return c.r.stat(p) }, nil)
+			if err != nil {
 				return value.NilValue, c.fail(a, p, err)
 			}
-			return e.value(), nil
+			return v.(entry).value(), nil
 		}),
 		"exists": clientPathMethod("exists", 1, func(a native.Args, c *client, p string) (value.Value, error) {
-			err := c.do(func() (err error) { _, err = c.r.stat(p); return })
+			_, err := c.do(func() (any, error) { return c.r.stat(p) }, nil)
 			switch {
 			case err == nil:
 				return value.MakeBool(true), nil
@@ -73,24 +72,24 @@ func init() {
 			return value.NilValue, c.fail(a, p, err)
 		}),
 		"read": clientPathMethod("read", 1, func(a native.Args, c *client, p string) (value.Value, error) {
-			var data []byte
-			if err := c.do(func() (err error) { data, err = c.r.read(p); return }); err != nil {
+			v, err := c.do(func() (any, error) { return c.r.read(p) }, nil)
+			if err != nil {
 				return value.NilValue, c.fail(a, p, err)
 			}
-			return value.MakeString(string(data)), nil
+			return value.MakeString(string(v.([]byte))), nil
 		}),
 		"write": clientPathMethod("write", 2, func(a native.Args, c *client, p string) (value.Value, error) {
 			data, err := a.String(1)
 			if err != nil {
 				return value.NilValue, err
 			}
-			if err := c.do(func() error { return c.r.write(p, []byte(data)) }); err != nil {
+			if _, err := c.do(func() (any, error) { return nil, c.r.write(p, []byte(data)) }, nil); err != nil {
 				return value.NilValue, c.fail(a, p, err)
 			}
 			return value.NilValue, nil
 		}),
 		"mkdir": clientPathMethod("mkdir", 1, func(a native.Args, c *client, p string) (value.Value, error) {
-			if err := c.do(func() error { return c.r.mkdir(p) }); err != nil {
+			if _, err := c.do(func() (any, error) { return nil, c.r.mkdir(p) }, nil); err != nil {
 				return value.NilValue, c.fail(a, p, err)
 			}
 			return value.NilValue, nil
@@ -103,13 +102,13 @@ func init() {
 			if len(names(to)) == 0 { // as for the source (clientPathMethod)
 				return value.NilValue, a.Errorf(value.IOError, "%s: %s", to, topRefused)
 			}
-			if err := c.do(func() error { return c.r.rename(p, to) }); err != nil {
+			if _, err := c.do(func() (any, error) { return nil, c.r.rename(p, to) }, nil); err != nil {
 				return value.NilValue, c.fail(a, p+" -> "+to, err)
 			}
 			return value.NilValue, nil
 		}),
 		"remove": clientPathMethod("remove", 1, func(a native.Args, c *client, p string) (value.Value, error) {
-			if err := c.do(func() error { return c.r.remove(p) }); err != nil {
+			if _, err := c.do(func() (any, error) { return nil, c.r.remove(p) }, nil); err != nil {
 				return value.NilValue, c.fail(a, p, err)
 			}
 			return value.NilValue, nil
@@ -231,6 +230,7 @@ type client struct {
 	url    string
 	l      *local
 	closed bool
+	busy   native.Busy // a task's request waits on a goroutine (do)
 }
 
 // p9::dial(url [, options]): connects to the 9P server at url
@@ -262,27 +262,32 @@ func dial9(env value.Env, args []value.Value) (value.Value, error) {
 		}
 	}
 	c := &client{url: u, l: localOf(env)}
-	// The connection is handed over under mu: when the program is
-	// cancelled, do returns while dial still runs, and a connection made
-	// after that is closed at once.
-	var mu sync.Mutex
-	var r remote
-	gaveUp := false
-	err = c.do(func() error {
+	// When the program is cancelled, do returns while dial still runs: a
+	// connection made after that is closed at once. One made for a task
+	// that was cancelled meanwhile is closed too (drop).
+	done := env.Done()
+	v, err := c.do(func() (any, error) {
 		got, err := dial(network, addr, o)
-		mu.Lock()
-		defer mu.Unlock()
-		if gaveUp && got != nil {
-			got.close()
-		} else {
-			r = got
+		if got != nil {
+			select {
+			case <-done:
+				got.close()
+				return nil, err
+			default:
+			}
 		}
-		return err
+		return got, err
+	}, func(v any) {
+		if r, ok := v.(remote); ok && r != nil {
+			r.close()
+		}
 	})
-	mu.Lock()
-	gaveUp = true
-	c.r = r
-	mu.Unlock()
+	if r, ok := v.(remote); ok {
+		c.r = r
+	}
+	if err == native.ErrPark {
+		return value.NilValue, err // the task waits
+	}
 	if err != nil {
 		var refused *attachError
 		switch {
@@ -351,31 +356,82 @@ func dialOpts(a native.Args, o *dialOptions) error {
 	return bad
 }
 
-// do runs fn, which talks with the server, and waits for it: meanwhile the
-// functions of the program's own servers can run. When the program is
-// cancelled, the connection is closed.
-func (c *client) do(fn func() error) error {
-	done := make(chan struct{})
-	var err error
-	go func() {
-		defer close(done)
-		err = fn()
-	}()
-	if werr := c.l.wait(done); werr != nil {
-		if c.r != nil && !c.closed {
-			c.closed = true
-			c.r.close()
+// do runs fn, which talks with the server, on a goroutine and waits for
+// it, giving what fn gives. In a program with trees of its own (p9::Tree),
+// the functions of those trees run meanwhile, on the interpreter's
+// goroutine (their servers ask for them). Else the wait lets other tasks
+// run (native.Await): the call comes again when fn is done, and do gives
+// fn's result at once; drop, if not nil, gets a result whose task was
+// cancelled meanwhile. When the program is cancelled, the connection is
+// closed.
+func (c *client) do(fn func() (any, error), drop func(any)) (any, error) {
+	if c.l.trees > 0 {
+		done := make(chan struct{})
+		var v any
+		var err error
+		go func() {
+			defer close(done)
+			v, err = fn()
+		}()
+		if werr := c.l.wait(done); werr != nil {
+			c.shut()
+			return nil, werr
 		}
-		return werr
+		return v, err
 	}
-	return err
+	env := c.l.env
+	cancelled := env.Done()
+	r, err := native.Await(env, &c.busy, func() (value.Value, error) {
+		done := make(chan struct{})
+		var d doResult
+		go func() {
+			defer close(done)
+			d.v, d.err = fn()
+		}()
+		select {
+		case <-done:
+			return value.MakeInternal(&d), nil
+		case <-cancelled: // the program was cancelled
+			return value.NilValue, nil
+		}
+	}, func(v value.Value) {
+		if d := v.Obj().(*doResult); drop != nil && d.err == nil {
+			drop(d.v)
+		}
+	})
+	if err != nil {
+		return nil, err // the task waits, or was cancelled
+	}
+	if r.IsNil() || env.Err() != nil {
+		c.shut()
+		return nil, env.Err()
+	}
+	d := r.Obj().(*doResult)
+	return d.v, d.err
+}
+
+// doResult is what fn of do gave.
+type doResult struct {
+	v   any
+	err error
+}
+
+// shut closes the connection, when the program was cancelled.
+func (c *client) shut() {
+	if c.r != nil && !c.closed {
+		c.closed = true
+		c.r.close()
+	}
 }
 
 // fail makes the exception for an error about path p: a refusal of the
 // server is an IOError; a lost connection a NetError, and the client is
 // closed.
 func (c *client) fail(a native.Args, p string, err error) error {
+	_, kukelError := err.(*value.Error)
 	switch {
+	case err == native.ErrPark || kukelError: // the task waits, or was cancelled (do)
+		return err
 	case c.l.env.Err() != nil: // cancelled: passed on as it is
 		return err
 	case c.closed:

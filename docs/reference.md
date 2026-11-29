@@ -2619,15 +2619,18 @@ other tasks run meanwhile: `time::sleep`; `readline`, and `readline` and
 (`connect`, `lookup`, reading and writing a connection, `accept`,
 `starttls`, a UDP socket's `receive`); `proc` and `process` (`run`,
 `pipe`, a program's `wait`); `worker` (`receive`, `wait`); `zmq`
-(`connect`, `send`, `receive`, the linger of `close`); and
-`events::run()` (its handlers are calls from Go, so they cannot wait).
-What a task waited for when it is cancelled is not lost: a line or data
-read goes to the next read, a connection accepted to the next `accept`, a
-message received to the next `receive`. These still hold up all tasks
-until they are done: `zmq::poll`, `term`'s keys, `tk`'s dialogs, a file's
-`lock` and opening a FIFO, and `p9`. Two tasks that read the same
-connection, file or standard input at once take turns: the second waits
-until the first has its data.
+(`connect`, `send`, `receive`, `poll`, the linger of `close`); `term::key`;
+a file's `lock` and opening a FIFO; a `p9` client (in a program that has
+no `p9::Tree` of its own); and `events::run()` (its handlers are calls
+from Go, so they cannot wait). What a task waited for when it is cancelled
+is not lost: a line, data or a key read goes to the next read, a
+connection accepted to the next `accept`, a message received to the next
+`receive`. These still hold up all tasks until they are done: `tk`'s
+dialogs (they run on the process's main thread, which is the
+interpreter's), and a `p9` client's calls in a program that has trees of
+its own (the trees' functions run while the client waits). Two tasks
+that read the same connection, file, terminal or standard input at once
+take turns: the second waits until the first has its data.
 
 | Function | Description |
 |---|---|

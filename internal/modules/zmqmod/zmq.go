@@ -50,7 +50,14 @@ type socket struct {
 	requested bool        // a REQ socket sent a request: it may receive
 	lastSend  time.Time   // for the linger of close
 
-	receiving native.Busy // a task's receive waits on a goroutine (native.Await)
+	receiving native.Busy  // a task's receive waits on a goroutine (native.Await)
+	polling   *native.Busy // of the poll a task waits in with this socket, if any
+}
+
+// waitedOn reports whether a task waits for the socket's messages, in
+// receive or poll.
+func (s *socket) waitedOn() bool {
+	return s.receiving.Held() || s.polling != nil && s.polling.Held()
 }
 
 // handler is what onmessage set up: the function, and the hold on the
@@ -423,6 +430,9 @@ func receive(a native.Args, env value.Env, s *socket) (value.Value, error) {
 	if s.callbacks {
 		return value.NilValue, a.Errorf(value.ValueError, "messages go to the onmessage handler, receive() cannot take them")
 	}
+	if s.polling != nil && s.polling.Held() {
+		return value.NilValue, a.Errorf(value.ValueError, "a task is waiting in zmq::poll with this socket")
+	}
 	d := time.Duration(-1)
 	if a.Has(0) {
 		var err error
@@ -657,8 +667,8 @@ func poll(env value.Env, args []value.Value) (value.Value, error) {
 			return value.NilValue, a.Errorf(value.ValueError, "socket %d gives its messages to onmessage", i+1)
 		case sendOnly[s.kind]:
 			return value.NilValue, a.Errorf(value.ValueError, "socket %d is a %s socket, which cannot receive messages", i+1, s.kind)
-		case s.receiving.Held():
-			return value.NilValue, a.Errorf(value.ValueError, "socket %d: a task is waiting in its receive", i+1)
+		case s.waitedOn():
+			return value.NilValue, a.Errorf(value.ValueError, "socket %d: a task is waiting for its messages", i+1)
 		}
 		socks[i] = s
 	}
@@ -667,6 +677,12 @@ func poll(env value.Env, args []value.Value) (value.Value, error) {
 		if timeout, err = a.Seconds(1, "a usable timeout"); err != nil {
 			return value.NilValue, err
 		}
+	}
+	if v, err, again := native.Resumed(env); again { // the call again after the wait
+		if err != nil {
+			return value.NilValue, err // cancelled
+		}
+		return pollResult(env, elems, socks, v.Obj().(*polled))
 	}
 	for i, s := range socks { // a message poll found earlier, not yet received
 		if s.got != nil {
@@ -678,17 +694,45 @@ func poll(env value.Env, args []value.Value) (value.Value, error) {
 		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(s.startRecv())})
 	}
 	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(env.Done())})
-	if timeout >= 0 {
-		t := time.NewTimer(timeout)
-		defer t.Stop()
-		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(t.C)})
+	busy := &native.Busy{} // marks the sockets while a task waits here
+	for _, s := range socks {
+		s.polling = busy
 	}
-	waiting := native.Wait(env)
-	chosen, recv, _ := reflect.Select(cases)
-	waiting.Done()
-	switch {
+	v, err := native.Await(env, busy, func() (value.Value, error) { // other tasks run meanwhile
+		if timeout >= 0 {
+			t := time.NewTimer(timeout)
+			defer t.Stop()
+			cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(t.C)})
+		}
+		chosen, recv, _ := reflect.Select(cases)
+		p := &polled{chosen: chosen}
+		if chosen < len(socks) {
+			p.r = recv.Interface().(result)
+		}
+		return value.MakeInternal(p), nil
+	}, func(v value.Value) { // the task was cancelled: the message is for the next receive
+		if p := v.Obj().(*polled); p.chosen < len(socks) {
+			socks[p.chosen].got, socks[p.chosen].pending = &p.r, nil
+		}
+	})
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
+	}
+	return pollResult(env, elems, socks, v.Obj().(*polled))
+}
+
+// polled is the end of a poll's wait: the case Select chose, and the
+// message when it is a socket's.
+type polled struct {
+	chosen int
+	r      result
+}
+
+// pollResult takes in the end of a poll's wait.
+func pollResult(env value.Env, elems []value.Value, socks []*socket, p *polled) (value.Value, error) {
+	switch chosen := p.chosen; {
 	case chosen < len(socks):
-		r := recv.Interface().(result)
+		r := p.r
 		socks[chosen].got, socks[chosen].pending = &r, nil
 		// Select picks at random among sockets that are ready together:
 		// an earlier one that has a message too wins.

@@ -145,7 +145,18 @@ func key(env value.Env, args []value.Value) (value.Value, error) {
 		}
 	}
 	k := keysOf(env)
-	b, ok, err := k.next(env, wait)
+	var b byte
+	var ok bool
+	if v, werr, again := native.Resumed(env); again { // the call again after waiting for the first byte
+		if werr != nil {
+			return value.NilValue, werr // cancelled
+		}
+		if b, ok, err = k.took(v); err == nil {
+			err = env.Err()
+		}
+	} else if b, ok, err = k.first(env, wait); err == native.ErrPark {
+		return value.NilValue, err // the task waits
+	}
 	if err == nil && ok {
 		var name string
 		if name, err = k.decode(env, b); err == nil {
@@ -177,6 +188,7 @@ type keys struct {
 	pending bool            // a byte was asked for and not taken yet
 	back    []byte          // bytes read ahead that start the next key
 	raw     bool            // inside term::raw with a terminal
+	busy    native.Busy     // a task waits for a key on a goroutine (first)
 }
 
 type readResult struct {
@@ -230,6 +242,69 @@ func (k *keys) next(env value.Env, wait time.Duration) (byte, bool, error) {
 	case <-env.Done():
 		return 0, false, env.Err()
 	}
+}
+
+// first is next for the first byte of a key: its wait (a person typing)
+// lets other tasks run (native.Await); the call then comes again, and took
+// takes in what came. The bytes after it, which come at once, are read with
+// next.
+func (k *keys) first(env value.Env, wait time.Duration) (byte, bool, error) {
+	if len(k.back) > 0 || !k.pending && k.in.Buffered() > 0 {
+		return k.next(env, wait)
+	}
+	if !k.pending {
+		if k.want == nil {
+			k.want, k.got = make(chan struct{}), make(chan readResult, 1)
+			go func() {
+				for range k.want {
+					b, err := k.in.ReadByte()
+					k.got <- readResult{b, err}
+				}
+			}()
+		}
+		k.want <- struct{}{}
+		k.pending = true
+	}
+	got, done := k.got, env.Done()
+	v, err := native.Await(env, &k.busy, func() (value.Value, error) {
+		var timeout <-chan time.Time
+		if wait >= 0 {
+			t := time.NewTimer(wait)
+			defer t.Stop()
+			timeout = t.C
+		}
+		select {
+		case r := <-got:
+			return value.MakeInternal(&r), nil
+		case <-timeout:
+		case <-done:
+		}
+		return value.NilValue, nil
+	}, func(v value.Value) { // the task was cancelled: the byte starts the next key
+		r := v.Obj().(*readResult)
+		k.pending = false
+		if r.err == nil {
+			k.back = append([]byte{r.b}, k.back...)
+		}
+	})
+	if err != nil {
+		return 0, false, err // the task waits, or was cancelled
+	}
+	if err := env.Err(); err != nil {
+		return 0, false, err // the program was cancelled
+	}
+	return k.took(v)
+}
+
+// took takes in the end of first's wait: a byte, or nil when the time was
+// up (or the program was cancelled).
+func (k *keys) took(v value.Value) (byte, bool, error) {
+	if v.IsNil() {
+		return 0, false, nil
+	}
+	r := v.Obj().(*readResult)
+	k.pending = false
+	return r.b, r.err == nil, r.err
 }
 
 // more gives the next byte of a key that started with b, if it comes

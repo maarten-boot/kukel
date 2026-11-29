@@ -110,6 +110,7 @@ type file struct {
 	// and what it read for a task that was cancelled meanwhile is kept
 	// for the next read.
 	reading native.Busy
+	locking native.Busy // a task waits for its lock on a goroutine
 	kept    string
 	hasKept bool
 }
@@ -148,11 +149,26 @@ func open(env value.Env, args []value.Value) (value.Value, error) {
 	if !ok {
 		return value.NilValue, a.Errorf(value.ValueError, `the mode %q is not one of "r", "w", "a" and "x", with or without "+"`, mode)
 	}
+	var osf *os.File
 	if info, err := os.Stat(path); err == nil && info.Mode()&fs.ModeNamedPipe != 0 {
-		defer native.Wait(env).Done() // opening a FIFO waits for its other end
-	}
-	osf, err := os.OpenFile(path, openFlags(mode, flags), 0o644)
-	if err != nil {
+		// Opening a FIFO waits for its other end; other tasks run meanwhile.
+		v, err := native.Await(env, nil, func() (value.Value, error) {
+			osf, err := os.OpenFile(path, openFlags(mode, flags), 0o644)
+			return value.MakeInternal(&fifoOpened{osf, err}), nil
+		}, func(v value.Value) { // the task was cancelled meanwhile
+			if o := v.Obj().(*fifoOpened); o.err == nil {
+				o.f.Close()
+			}
+		})
+		if err != nil {
+			return value.NilValue, err // the task waits, or was cancelled
+		}
+		o := v.Obj().(*fifoOpened)
+		if o.err != nil {
+			return value.NilValue, ioError(a, o.err)
+		}
+		osf = o.f
+	} else if osf, err = os.OpenFile(path, openFlags(mode, flags), 0o644); err != nil {
 		return value.NilValue, ioError(a, err)
 	}
 	info, err := osf.Stat()
@@ -164,6 +180,18 @@ func open(env value.Env, args []value.Value) (value.Value, error) {
 		return value.NilValue, ioError(a, err)
 	}
 	return newFile(env, path, mode, osf, !info.Mode().IsRegular()), nil
+}
+
+// fifoOpened is the end of opening a FIFO on a goroutine (native.Await).
+type fifoOpened struct {
+	f   *os.File
+	err error
+}
+
+// lockResult is the end of waiting for a lock on a goroutine.
+type lockResult struct {
+	ok, held bool // got it; holds a lock (the old one, if it did not get it)
+	err      error
 }
 
 // newFile makes the fs::File of osf, opened as mode, and counts it among
@@ -407,6 +435,9 @@ func method(name string, min, max int, fn func(a native.Args, env value.Env, f *
 		}
 		if f.reading.Held() && !anyTime && name != "readline" && name != "read" && name != "iter" {
 			return value.NilValue, a.Errorf(value.ValueError, "%s: a task is reading it", f.name)
+		}
+		if f.locking.Held() && !anyTime && name != "lock" {
+			return value.NilValue, a.Errorf(value.ValueError, "%s: a task waits for its lock", f.name)
 		}
 		return fn(a, env, f)
 	}
@@ -828,6 +859,12 @@ func lock(a native.Args, env value.Env, f *file) (value.Value, error) {
 	if f.mem != nil {
 		return value.NilValue, a.Errorf(value.ValueError, "a file in memory cannot be locked (no other program can see it)")
 	}
+	if v, err, again := native.Resumed(env); again { // the call again after waiting for the lock
+		if err != nil {
+			return value.NilValue, err // cancelled
+		}
+		return f.applyLock(a, env, kind, v.Obj().(*lockResult))
+	}
 	if f.locked == kind {
 		return value.True, nil
 	}
@@ -861,25 +898,57 @@ func lock(a native.Args, env value.Env, f *file) (value.Value, error) {
 	if ok, err := try(); ok || err != nil || (timed && limit == 0) {
 		return value.MakeBool(ok), err
 	}
-	defer native.Wait(env).Done()
-	deadline := time.Now().Add(limit)
-	for pause := time.Millisecond; ; pause = min(2*pause, 50*time.Millisecond) {
-		if timed {
-			if left := time.Until(deadline); left <= 0 {
-				return value.False, nil
-			} else if pause > left {
-				pause = left
+	// Try again and again on a goroutine, while other tasks run.
+	osf, exclusive, held, done := f.f.(*os.File), kind == "exclusive", f.locked != "", env.Done()
+	v, err := native.Await(env, &f.locking, func() (value.Value, error) {
+		deadline := time.Now().Add(limit)
+		for pause := time.Millisecond; ; pause = min(2*pause, 50*time.Millisecond) {
+			if timed {
+				if left := time.Until(deadline); left <= 0 {
+					return value.MakeInternal(&lockResult{held: held}), nil
+				} else if pause > left {
+					pause = left
+				}
+			}
+			select {
+			case <-time.After(pause):
+			case <-done: // the program was cancelled
+				return value.MakeInternal(&lockResult{held: held}), nil
+			}
+			ok, kept, err := tryLock(osf, exclusive, held)
+			held = ok || kept && held
+			if ok || err != nil {
+				return value.MakeInternal(&lockResult{ok, held, err}), nil
 			}
 		}
-		select {
-		case <-time.After(pause):
-		case <-env.Done(): // the program was cancelled
-			return value.NilValue, env.Err()
+	}, func(v value.Value) { // the task was cancelled: the file is as the waiting left it
+		if r := v.Obj().(*lockResult); r.ok {
+			f.locked = kind
+		} else if !r.held {
+			f.locked = ""
 		}
-		if ok, err := try(); ok || err != nil {
-			return value.MakeBool(ok), err
-		}
+	})
+	if err != nil {
+		return value.NilValue, err // the task waits, or was cancelled
 	}
+	return f.applyLock(a, env, kind, v.Obj().(*lockResult))
+}
+
+// applyLock takes in what waiting for a lock of kind ended with.
+func (f *file) applyLock(a native.Args, env value.Env, kind string, r *lockResult) (value.Value, error) {
+	switch {
+	case r.ok:
+		f.locked = kind
+	case !r.held:
+		f.locked = "" // a failed change of kind that lost the old lock
+	}
+	if r.err != nil {
+		return value.NilValue, ioError(a, r.err)
+	}
+	if err := env.Err(); err != nil {
+		return value.NilValue, err
+	}
+	return value.MakeBool(r.ok), nil
 }
 
 // f->unlock(): writes out what is buffered (written under the lock), then
