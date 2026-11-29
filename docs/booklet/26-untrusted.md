@@ -1,6 +1,6 @@
 # C. Code that is not trusted
 
-[The booklet](README.md) · previous: [B. Go in Kukel: host modules](24-host-modules.md) · next: [D. Tables](26-tables.md)
+[The booklet](README.md) · previous: [B. Go in Kukel: host modules](25-host-modules.md) · next: [D. Tables](27-tables.md)
 
 A Go program that runs scripts written by its users must keep them in
 check: a script should not read the server's files, should not run
@@ -10,7 +10,7 @@ program four controls:
 | Control | Stops |
 |---|---|
 | `CompileOptions.DenyBuiltins` | built-in functions: `kukel.SystemBuiltins` are those that reach files, the environment, standard input and `exit` |
-| `CompileOptions.StandardModules` | standard modules: only those listed may be used (`fs`, `db`, `net`, `zmq`, `p9`, `worker`, ... left out); `[]string{}` allows none, but nil, the default, allows **all** but `process` (which starts programs: `proc`, chapter 19), which must always be named |
+| `CompileOptions.StandardModules` | standard modules: only those listed may be used (`fs`, `db`, `net`, `zmq`, `p9`, `worker`, ... left out); `[]string{}` allows none, but nil, the default, allows **all** but `process` (which starts programs: `proc`, chapter 20), which must always be named |
 | `CompileOptions.NoFileModules` | program files: `use` finds only standard modules, no `.kkl` files from disk |
 | `Options.StepLimit`, `in.CallContext(ctx, ...)` | running too long: after a number of steps, or when a context ends |
 
@@ -137,4 +137,4 @@ returns.
 5. Keep memory in mind; for scripts from strangers, a process of their
    own.
 
-[The booklet](README.md) · previous: [B. Go in Kukel: host modules](24-host-modules.md) · next: [D. Tables](26-tables.md)
+[The booklet](README.md) · previous: [B. Go in Kukel: host modules](25-host-modules.md) · next: [D. Tables](27-tables.md)

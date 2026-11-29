@@ -58,26 +58,29 @@ takes them one by one.
     objects in tables (`db`)
 17. [Events and workers](17-events.md): the event loop (`events`), work in
     parallel (`worker`)
-18. [Networking](18-networking.md): TCP and UDP (`net`), messages (`zmq`),
+18. [Tasks](18-tasks.md): functions that take turns in one interpreter,
+    with channels between them; a server with a task for each connection
+    (`task`)
+19. [Networking](19-networking.md): TCP and UDP (`net`), messages (`zmq`),
     files over the network (`p9`)
-19. [Running programs](19-programs.md): other programs from Kukel, with
+20. [Running programs](20-programs.md): other programs from Kukel, with
     their arguments as values; pipelines, conversations, a bash script
     turned into Kukel (`proc`)
-20. [The terminal](20-terminal.md): a key at a time (`term`)
-21. [The tools](21-tools.md): formatting, the debugger, the profiler,
+21. [The terminal](21-terminal.md): a key at a time (`term`)
+22. [The tools](22-tools.md): formatting, the debugger, the profiler,
     building
-22. [Windows](22-windows.md): windows, forms, menus and drawing (`tk`, in
+23. [Windows](23-windows.md): windows, forms, menus and drawing (`tk`, in
     `kukel-tk`)
 
 ## Appendices
 
 For Go programmers, and to look things up:
 
-- A. [Embedding Kukel in Go](23-embedding.md): compiling, interpreters,
+- A. [Embedding Kukel in Go](24-embedding.md): compiling, interpreters,
   calling Kukel functions, values, errors
-- B. [Go in Kukel: host modules](24-host-modules.md): Go functions and
+- B. [Go in Kukel: host modules](25-host-modules.md): Go functions and
   classes that Kukel code uses
-- C. [Code that is not trusted](25-untrusted.md): what a script may use,
+- C. [Code that is not trusted](26-untrusted.md): what a script may use,
   and how long it may run
-- D. [Tables](26-tables.md): keywords, operators, statements, escapes,
+- D. [Tables](27-tables.md): keywords, operators, statements, escapes,
   built-in functions, kinds of errors, the modules, what stays the same

@@ -302,11 +302,11 @@ The [booklet](booklet/README.md) goes on from here:
 | JSON, regular expressions, text by character | [chapter 14](booklet/14-text.md) |
 | databases | [chapter 16](booklet/16-databases.md) |
 | timers, events and workers in parallel | [chapter 17](booklet/17-events.md) |
-| the network | [chapter 18](booklet/18-networking.md) |
-| running other programs | [chapter 19](booklet/19-programs.md) |
-| the debugger, the profiler and the other tools | [chapter 21](booklet/21-tools.md) |
-| windows | [chapter 22](booklet/22-windows.md) |
-| running Kukel from a Go program | [appendix A](booklet/23-embedding.md) |
+| the network | [chapter 19](booklet/19-networking.md) |
+| running other programs | [chapter 20](booklet/20-programs.md) |
+| the debugger, the profiler and the other tools | [chapter 22](booklet/22-tools.md) |
+| windows | [chapter 23](booklet/23-windows.md) |
+| running Kukel from a Go program | [appendix A](booklet/24-embedding.md) |
 
 And elsewhere:
 

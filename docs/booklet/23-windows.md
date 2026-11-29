@@ -1,6 +1,6 @@
-# 22. Windows
+# 23. Windows
 
-[The booklet](README.md) · previous: [21. The tools](21-tools.md) · next: [A. Embedding Kukel in Go](23-embedding.md)
+[The booklet](README.md) · previous: [22. The tools](22-tools.md) · next: [A. Embedding Kukel in Go](24-embedding.md)
 
 The module `tk` opens windows on the desktop, with buttons, text fields,
 lists, menus, dialogs and a canvas to draw on. It uses Tk, the toolkit of
@@ -176,4 +176,4 @@ have it, for example with a setting in a file.
 
 The [reference](../reference.md#tk) describes each, with its options.
 
-[The booklet](README.md) · previous: [21. The tools](21-tools.md) · next: [A. Embedding Kukel in Go](23-embedding.md)
+[The booklet](README.md) · previous: [22. The tools](22-tools.md) · next: [A. Embedding Kukel in Go](24-embedding.md)

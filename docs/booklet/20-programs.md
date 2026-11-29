@@ -1,6 +1,6 @@
-# 19. Running programs
+# 20. Running programs
 
-[The booklet](README.md) · previous: [18. Networking](18-networking.md) · next: [20. The terminal](20-terminal.md)
+[The booklet](README.md) · previous: [19. Networking](19-networking.md) · next: [21. The terminal](21-terminal.md)
 
 Much of the work on a computer is done by programs that are already
 there: `git`, `go`, `grep`, `tar`, `ssh`. The module `proc` runs them from
@@ -291,4 +291,4 @@ a `kukel run` with Ctrl-C, the programs it started stop with it.
 The full list of options and results is in the
 [reference](../reference.md#proc).
 
-[The booklet](README.md) · previous: [18. Networking](18-networking.md) · next: [20. The terminal](20-terminal.md)
+[The booklet](README.md) · previous: [19. Networking](19-networking.md) · next: [21. The terminal](21-terminal.md)

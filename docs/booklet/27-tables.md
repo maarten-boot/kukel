@@ -1,6 +1,6 @@
 # D. Tables
 
-[The booklet](README.md) · previous: [C. Code that is not trusted](25-untrusted.md)
+[The booklet](README.md) · previous: [C. Code that is not trusted](26-untrusted.md)
 
 The short forms of what the chapters explain, to look things up. The
 [reference](../reference.md) has every detail, and
@@ -107,11 +107,11 @@ yield x;          local y = yield x;          yield from g;
 | `time`, `uuid` | dates and times, identifiers | 15 |
 | `db` | SQLite, PostgreSQL, MySQL | 16 |
 | `events`, `worker` | the event loop, work in parallel | 17 |
-| `task` | tasks that take turns in one interpreter, with channels (not in this booklet yet: the reference, section `task`) | — |
-| `net`, `zmq`, `p9` | TCP and UDP, messages, files over the network | 18 |
-| `proc` (on `process`) | running other programs: pipelines, conversations, a shell when wanted (written in Kukel) | 19 |
-| `term` | the terminal a key at a time | 20 |
-| `tk` | windows (in `kukel-tk`) | 22 |
+| `task` | tasks that take turns in one interpreter, with channels | 18 |
+| `net`, `zmq`, `p9` | TCP and UDP, messages, files over the network | 19 |
+| `proc` (on `process`) | running other programs: pipelines, conversations, a shell when wanted (written in Kukel) | 20 |
+| `term` | the terminal a key at a time | 21 |
+| `tk` | windows (in `kukel-tk`) | 23 |
 | `iter` | generators to make and combine sequences (written in Kukel) | 11 |
 
 ## What stays the same
@@ -124,4 +124,4 @@ change is the bytecode format (rebuild `.kkc` files from their source when
 the CHANGELOG says so), the words of error messages, and how fast things
 run.
 
-[The booklet](README.md) · previous: [C. Code that is not trusted](25-untrusted.md)
+[The booklet](README.md) · previous: [C. Code that is not trusted](26-untrusted.md)

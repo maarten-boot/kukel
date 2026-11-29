@@ -1,6 +1,6 @@
 # 17. Events and workers
 
-[The booklet](README.md) · previous: [16. Databases](16-databases.md) · next: [18. Networking](18-networking.md)
+[The booklet](README.md) · previous: [16. Databases](16-databases.md) · next: [18. Tasks](18-tasks.md)
 
 A program often waits for several things at once: a timer, a message from
 the network, a click in a window. Kukel has two answers. The *event loop*
@@ -53,11 +53,12 @@ nothing left to wait for
 The functions run one at a time, never at once, so they can share
 variables without any care. The other side of that: a function that
 takes long holds everything up. Keep handlers short, and give long work
-to a worker.
+to a worker. (Code that waits in many steps, such as a conversation over
+the network, reads more easily as a task: chapter 18.)
 
 Other modules deliver their events through the same loop: connections
-and packets of `net`, sockets of `zmq` (next chapter), messages of
-workers, and windows of `tk` (chapter 22). One program can mix them all.
+and packets of `net`, sockets of `zmq` (chapter 19), messages of
+workers, and windows of `tk` (chapter 23). One program can mix them all.
 
 ## When a handler fails
 
@@ -190,4 +191,4 @@ done
 A worker can also run another program: `worker::startfile("job.kkl",
 args...)`.
 
-[The booklet](README.md) · previous: [16. Databases](16-databases.md) · next: [18. Networking](18-networking.md)
+[The booklet](README.md) · previous: [16. Databases](16-databases.md) · next: [18. Tasks](18-tasks.md)
