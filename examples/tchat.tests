@@ -1,0 +1,63 @@
+# Tests of tchat.kkl, run in examples/ (see examples/README.md). demo runs
+# the server and its clients as tasks of one process, over TCP on
+# 127.0.0.1; each step waits for the lines it expects, so the output is
+# always the same. A server and clients in several processes cannot be run
+# from here.
+
+$ demo
+[ann] name?
+[ann] * ann joined
+[bob] name?
+[bob] * bob joined
+[ann] * bob joined
+[ann] ann: hi bob
+[bob] ann: hi bob
+[bob] bob: hi ann, the disk is full again
+[ann] bob: hi ann, the disk is full again
+[carol] name?
+[carol] * the name ann is taken: bye
+[carol] (closed)
+[bob] * here: ann, bob
+[ann] * bye
+[ann] (closed)
+[bob] * ann left
+[bob] * bye
+[bob] (closed)
+[dave] name?
+[dave] * no name within 0.5 s: bye
+[dave] (closed)
+[erin] name?
+[erin] * erin joined
+[erin] * idle for 0.5 s: bye
+[erin] (closed)
+the server's log:
+  ann joined
+  bob joined
+  ann left
+  bob left
+  erin joined
+  erin left (idle for 0.5 s)
+
+$
+! tchat: no command
+! usage: tchat serve [-idle S] address | demo
+exit 2
+
+$ serve
+! tchat: serve needs an address
+! usage: tchat serve [-idle S] address | demo
+exit 2
+
+$ serve -idle 0 tcp://127.0.0.1:0
+! tchat: -idle takes 0.01 to 86400 seconds
+! usage: tchat serve [-idle S] address | demo
+exit 2
+
+$ demo now
+! tchat: wrong command line: demo now
+! usage: tchat serve [-idle S] address | demo
+exit 2
+
+$ serve nope://x
+! tchat: net::listen: "nope://x" is not an address such as "tcp://host:port" or "unix:///path" or "tls://host:port"
+exit 1

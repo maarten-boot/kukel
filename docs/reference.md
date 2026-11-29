@@ -2676,6 +2676,10 @@ A task prints as `task::Task(1 producer)`, a channel as `task::Chan(2/10)`
 (values held, capacity). Tasks and channels belong to the interpreter that
 made them: a worker cannot use them (`TypeError`).
 
+[examples/tchat.kkl](../examples/tchat.kkl) is a chat server over TCP with
+a task for each connection: a hub task keeps who is there, and each
+member gets an outbox channel that a writer task sends to its client.
+
 ### term
 
 ```

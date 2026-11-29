@@ -1,0 +1,343 @@
+// tchat: a chat server for lines of text over TCP, with a task for each
+// connection (module task, with net): no workers, no callbacks. A hub
+// task keeps who is there; the sessions send it their requests over a
+// channel, and it sends each member's lines into that member's outbox, a
+// channel that a writer task of the session empties onto the connection.
+// So a slow client holds up no one: when its outbox is full, the hub
+// drops it.
+//
+//     kukel run examples/tchat.kkl -- serve [-idle S] address
+//     kukel run examples/tchat.kkl -- demo
+//
+// For example "serve tcp://*:7000", then "nc localhost 7000" in a few
+// terminals: the server asks for a name, then each line is said to all;
+// "/who" lists who is there, "/quit" leaves. -idle: a client that sends
+// nothing for S seconds is told bye (also one that gives no name). demo
+// runs a server and its clients as tasks of one process, and prints what
+// the clients hear and the server's log. The exit code is 0, 1 after an
+// error, 2 for a wrong command line.
+use net;
+use task;
+
+usage(why) {
+    eprintln("tchat:", why);
+    eprintln("usage: tchat serve [-idle S] address | demo");
+    return 2;
+}
+
+main(args) {
+    local n = len(args), cmd = n > 0 ? args[0] : "";
+
+    try {
+        if (cmd == "serve") {
+            local idle = nil;
+
+            if (n > 2 && args[1] == "-idle") {
+                try {
+                    idle = float(args[2]);
+                } catch (e) {
+                    idle = 0;
+                }
+
+                if (!(idle >= 0.01 && idle <= 86400)) {
+                    return usage("-idle takes 0.01 to 86400 seconds");
+                }
+                args = slice(args, 2);
+                n -= 2;
+            }
+
+            if (n != 2) {
+                return usage("serve needs an address");
+            }
+            serve(args[1], idle);
+            return 0;
+        }
+
+        if (cmd == "demo" && n == 1) {
+            demo();
+            return 0;
+        }
+        return usage(cmd == "" ? "no command" : "wrong command line: " + join(args, " "));
+    } catch (e) {
+        eprintln("tchat:", e->message);
+        return 1;
+    }
+}
+
+// serve listens on address and serves until it is stopped (Ctrl-C).
+serve(address, idle) {
+    local l = net::listen(address);
+    local requests = task::chan(16);
+
+    task::spawn(hub, requests, fn(line) { println(line); });
+    println("serving", l->endpoint());
+    accepting(l, requests, idle);
+}
+
+// accepting starts a session for each connection that comes, until the
+// listener is closed.
+accepting(l, requests, idle) {
+    while (true) {
+        local c;
+
+        try {
+            c = l->accept();
+        } catch (e) {
+            if (l->closed()) {
+                return;
+            }
+            throw e;
+        }
+        task::spawn(session, c, requests, idle);
+    }
+}
+
+// hub keeps the members (name -> outbox) and takes the requests of the
+// sessions one at a time, until requests is closed. A request is a map
+// with kind join (name, outbox, reply: the hub sends true, or false for a
+// name that is taken), say (name, text), who (name) or leave (name, why).
+hub(requests, log) {
+    local members = {};
+
+    for (local r in requests) {
+        local name = r["name"];
+
+        if (r["kind"] == "join") {
+            if (haskey(members, name)) {
+                r["reply"]->send(false);
+                continue;
+            }
+            members[name] = r["outbox"];
+            r["reply"]->send(true);
+            log(name + " joined");
+            tell(members, "* " + name + " joined", log);
+        } else if (!haskey(members, name)) {
+            continue; // dropped meanwhile
+        } else if (r["kind"] == "say") {
+            tell(members, name + ": " + r["text"], log);
+        } else if (r["kind"] == "who") {
+            local names = keys(members);
+
+            sort(names);
+            put(members, name, "* here: " + join(names, ", "), log);
+        } else if (r["kind"] == "leave") {
+            local why = r["why"];
+
+            put(members, name, why == nil ? "* bye" : "* " + why + ": bye", log);
+            members[name]->close();
+            delete(members, name);
+            log(name + " left" + (why == nil ? "" : " (" + why + ")"));
+            tell(members, "* " + name + " left", log);
+        }
+    }
+}
+
+// tell puts line in the outbox of each member.
+tell(members, line, log) {
+    for (local name in keys(members)) {
+        put(members, name, line, log);
+    }
+}
+
+// put puts line in the outbox of member name, without waiting: a member
+// whose outbox is full does not read what it is sent, and is dropped.
+put(members, name, line, log) {
+    local outbox = members[name];
+
+    if (outbox == nil) {
+        return;
+    }
+
+    if (outbox->len() < outbox->cap()) {
+        outbox->send(line);
+        return;
+    }
+    outbox->close();
+    delete(members, name);
+    log(name + " dropped: it does not read");
+}
+
+// session talks with one client: it asks for a name, joins, and sends
+// each line it reads to the hub; a writer task sends the member's outbox
+// to the client. A client that is idle too long (idle seconds, nil: no
+// limit) is told bye.
+session(c, requests, idle) {
+    if (idle != nil) {
+        c->timeout(idle);
+    }
+    local name = nil, why = nil;
+
+    try {
+        c->println("name?");
+        local given = c->readline();
+
+        if (given == nil) {
+            c->close();
+            return;
+        }
+        given = trim(given);
+
+        if (given == "" || find(given, " ") >= 0) {
+            c->println("* a name is one word: bye");
+            c->close();
+            return;
+        }
+        local outbox = task::chan(64), reply = task::chan(1);
+
+        requests->send({"kind": "join", "name": given, "outbox": outbox, "reply": reply});
+
+        if (!reply->recv()) {
+            c->println("* the name " + given + " is taken: bye");
+            c->close();
+            return;
+        }
+        name = given;
+        task::spawn(writer, c, outbox);
+
+        for (local line = c->readline(); line != nil; line = c->readline()) {
+            line = trim(line);
+
+            if (line == "/quit") {
+                break;
+            } else if (line == "/who") {
+                requests->send({"kind": "who", "name": name});
+            } else if (line != "") {
+                requests->send({"kind": "say", "name": name, "text": line});
+            }
+        }
+    } catch (e) {
+        if (e->kind != "NetError") {
+            throw e;
+        }
+
+        if (find(e->message, "within") >= 0) {
+            why = "idle for " + str(idle) + " s";
+        } else {
+            why = "the connection failed";
+        }
+    }
+
+    if (name != nil) {
+        requests->send({"kind": "leave", "name": name, "why": why}); // the writer closes c
+    } else {
+        if (why != nil && !c->closed()) {
+            try {
+                c->println("* no name within " + str(idle) + " s: bye");
+            } catch (e) {
+            }
+        }
+        c->close();
+    }
+}
+
+// writer sends the lines of outbox to the client until the hub closes it.
+writer(c, outbox) {
+    try {
+        for (local line in outbox) {
+            c->println(line);
+        }
+    } catch (e) {
+        // the client is gone: the session finds out when it reads
+    }
+    c->close();
+}
+
+// demo runs a server and clients in this process, each client a task
+// that the demo steers: each step waits for the lines it expects, so the
+// output is always the same.
+demo() {
+    local l = net::listen("tcp://127.0.0.1:0");
+    local requests = task::chan(16), lines = [];
+    local h = task::spawn(hub, requests, fn(line) { push(lines, line); });
+    local a = task::spawn(accepting, l, requests, 0.5);
+    local address = l->endpoint();
+
+    local ann = client(address, "ann");
+
+    hear(ann, "* ann joined");
+    local bob = client(address, "bob");
+
+    hear(bob, "* bob joined");
+    hear(ann, "* bob joined");
+    say(ann, "hi bob");
+    hear(ann, "ann: hi bob");
+    hear(bob, "ann: hi bob");
+    say(bob, "hi ann, the disk is full again");
+    hear(bob, "bob: hi ann, the disk is full again");
+    hear(ann, "bob: hi ann, the disk is full again");
+
+    local carol = client(address, "carol", "ann");
+
+    hear(carol, "* the name ann is taken: bye");
+    hear(carol, nil);
+    say(bob, "/who");
+    hear(bob, "* here: ann, bob");
+    say(ann, "/quit");
+    hear(ann, "* bye");
+    hear(ann, nil);
+    hear(bob, "* ann left");
+    say(bob, "/quit");
+    hear(bob, "* bye");
+    hear(bob, nil);
+
+    local dave = connect(address, "dave");
+
+    hear(dave, "name?");
+    hear(dave, "* no name within 0.5 s: bye");
+    hear(dave, nil);
+
+    local erin = client(address, "erin");
+
+    hear(erin, "* erin joined");
+    hear(erin, "* idle for 0.5 s: bye");
+    hear(erin, nil);
+
+    l->close();
+    a->join();
+    requests->close();
+    h->join();
+    println("the server's log:");
+
+    for (local line in lines) {
+        println("  " + line);
+    }
+}
+
+// client connects to address as name, and gives the server the name
+// given (name when left out).
+client(address, name, given = name) {
+    local cl = connect(address, name);
+
+    hear(cl, "name?");
+    say(cl, given);
+    return cl;
+}
+
+// connect gives a client: a map with its connection and its name.
+connect(address, name) {
+    local c = net::connect(address, 5);
+
+    c->timeout(5);
+    return {"c": c, "name": name};
+}
+
+// say sends a line as client cl.
+say(cl, line) {
+    cl["c"]->println(line);
+}
+
+// hear reads the next line of client cl, prints it, and checks that it is
+// want (nil: the server closed the connection).
+hear(cl, want) {
+    local line = cl["c"]->readline();
+
+    println("[" + cl["name"] + "]", line == nil ? "(closed)" : line);
+
+    if (line != want) {
+        throw new Error("expected " + (want == nil ? "the end" : want));
+    }
+
+    if (line == nil) {
+        cl["c"]->close();
+    }
+}

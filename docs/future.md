@@ -2928,6 +2928,14 @@ run on, not in that of the deliveries; main went on after a joined task's
 `CancelledError`). Not fuzzed: real timeouts and sleeps (they would make
 the runs differ), waiting Go functions, cancelling the interpreter.
 
+*As built, a use* (2026-11-29, branch `task-example`):
+examples/tchat.kkl, a chat server over TCP with a task for each
+connection, a hub task, outbox channels and writer tasks, idle timeouts,
+and a `demo` that steers its clients as tasks (tchat.tests). It worked
+the first time it ran; what was awkward is in F-85 to F-87 (16.8). The
+calls of the module read well (`task::spawn(session, c, requests)`):
+nothing in it asks for the keywords of 16.2.
+
 *As built, many tasks* (2026-11-29, branch `many-tasks`): the test spawns
 and joins 10^5 tasks, and `TestTaskMemory` keeps a waiting task under
 2000 bytes. Found on the way: 10^5 tasks waiting on one channel took
@@ -2957,3 +2965,14 @@ spawned and joined take 1.8 s and 1.4 GB instead of 2.5 s and 3.2 GB.
 - **F-84** Order: tasks first (16.4 steps 1 to 6), the register VM after
   profiling (proposed), or the register VM first?
   *Answered (2026-11-28): as proposed.*
+- **F-85** (from examples/tchat.kkl) A send that must not wait: the hub
+  checks `outbox->len() < outbox->cap()` before `send`. A
+  `ch->trysend(v)` that gives false instead of waiting (proposed), or
+  sends in `task::alt` (Go's `select` with send cases)?
+- **F-86** (from examples/tchat.kkl) A timeout of a read is a `NetError`
+  that only its message (`no data within 5 seconds`) tells apart from a
+  broken connection. Its own kind, `TimeoutError` (proposed), or a field
+  of the error?
+- **F-87** (from examples/tchat.kkl) The keywords `spawn`, `chan` and
+  `alt` of 16.2: not now (proposed): the module's calls read well, and
+  the awkward parts (F-85, F-86) are not syntax.
