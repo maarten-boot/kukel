@@ -15,6 +15,20 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.14.1 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.14: programs and
+`.kkc` files work unchanged.
+
+- Fixed: many tasks waiting on one channel slowed down with their square:
+  each new wait looked through all those before it (100 000 tasks took
+  83 s). It now looks only when the channel's wait list is full: 40 000
+  waiting tasks went from 7.4 s to 0.1 s. Q121.
+- A task takes less memory: its stack starts at 16 values, not 64, so a
+  waiting task takes about 1.3 KB instead of 3 KB; a million tasks
+  spawned and joined take 1.8 s and 1.4 GB instead of 2.5 s and 3.2 GB.
+  Q121.
+
 ## v1.14.0 (2026-11-29)
 
 Syntax version 12 and bytecode format 13, as in v1.13: programs and
