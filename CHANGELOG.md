@@ -15,6 +15,18 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.13.0 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.12: programs and
+`.kkc` files work unchanged.
+
+- `kukel profile -pprof` (and the Go API's `WritePprof`): in a program
+  with tasks, each sample has the label `task`, the function its task
+  runs (`main` for `main`, also before the first `task::spawn`), so that
+  `go tool pprof -tagfocus task=serve` shows the tasks that run `serve`
+  only, and `-tags` the time of each. A program without tasks gets no
+  such label. Q121.
+
 ## v1.12.0 (2026-11-29)
 
 Syntax version 12 and bytecode format 13, as in v1.11: programs and
