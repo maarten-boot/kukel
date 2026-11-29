@@ -174,11 +174,11 @@ main() {
 		{"many tasks", `
 main() {
     local ts = [];
-    for (local i = 0; i < 20000; i++) push(ts, task::spawn(fn(x) { task::pass(); return x * 2; }, i));
+    for (local i = 0; i < 100000; i++) push(ts, task::spawn(fn(x) { task::pass(); return x * 2; }, i));
     local s = 0;
     for (local t in ts) s += t->join();
     println(s);
-}`, "399980000\n", 0},
+}`, "9999900000\n", 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -680,4 +680,37 @@ func runWithArgs(t *testing.T, src string, args []string, uses ...string) (strin
 	defer in.Close()
 	_, err = in.Run(args...)
 	return out.String(), err
+}
+
+// The memory of a task that waits: 100 000 tasks waiting on a channel
+// (alive when Run returns, until Close), measured on the heap.
+func TestTaskMemory(t *testing.T) {
+	const n = 100000
+	p, err := kukel.CompileSource("t.kkl", `use task;
+main() {
+    local c = task::chan();
+    for (local i = 0; i < 100000; i++) task::spawn(fn(c) { c->recv(); }, c);
+    task::pass();
+}`, kukel.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := kukel.New(p, kukel.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	if _, err := in.Run(); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	per := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) / n
+	t.Logf("%d bytes a waiting task", per)
+	if per > 2000 {
+		t.Errorf("%d bytes a waiting task, more than 2000 (it was 1267 with a stack of 16 values; 64, 3060)", per)
+	}
 }

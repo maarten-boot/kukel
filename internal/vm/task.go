@@ -145,7 +145,7 @@ func (vm *VM) CurrentTask() *Task {
 // queue: it runs when the running task waits or yields.
 func (vm *VM) Spawn(fn value.Value, args []value.Value) *Task {
 	s := vm.tasks()
-	t := &Task{vm: vm, id: s.nextID, name: calleeName(fn), th: newThread(64), fn: fn, args: append([]value.Value(nil), args...)}
+	t := &Task{vm: vm, id: s.nextID, name: calleeName(fn), th: newThread(16), fn: fn, args: append([]value.Value(nil), args...)}
 	t.th.task = t
 	s.nextID++
 	s.live++

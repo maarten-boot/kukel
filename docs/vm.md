@@ -645,7 +645,10 @@ generator in a list of the VM instead.
 Module `task` (reference.md §11, docs/future.md §16) runs functions as
 **tasks** in one VM, taking turns: each task has a thread of its own
 (stack, frames, handlers; section 4.1), and the VM runs one at a time
-(`internal/vm/task.go`). The program's main thread is task 0.
+(`internal/vm/task.go`). The program's main thread is task 0. A task's
+stack starts at 16 values and grows as the main thread's does: a task
+that waits takes about 1.3 KB (`TestTaskMemory`; with 64 values it was
+3 KB), and 10^6 tasks spawned and joined take 1.8 s and 1.4 GB.
 
 A task gives way only where it waits. A Go function that must wait (a
 channel's `recv`, `task::sleep`, `join`) calls `Park`, puts the task in

@@ -2928,6 +2928,15 @@ run on, not in that of the deliveries; main went on after a joined task's
 `CancelledError`). Not fuzzed: real timeouts and sleeps (they would make
 the runs differ), waiting Go functions, cancelling the interpreter.
 
+*As built, many tasks* (2026-11-29, branch `many-tasks`): the test spawns
+and joins 10^5 tasks, and `TestTaskMemory` keeps a waiting task under
+2000 bytes. Found on the way: 10^5 tasks waiting on one channel took
+83 s, since every wait looked through all the waits before it to drop
+those that were over (for `alt`): it does so now only when the list is
+full (0.1 s for 4·10^4, which took 7.4 s); and a task's stack started at
+64 values, 3 KB a waiting task: at 16 it is 1.3 KB, and 10^6 tasks
+spawned and joined take 1.8 s and 1.4 GB instead of 2.5 s and 3.2 GB.
+
 ### 16.8 Open questions
 
 - **F-80** When `main` returns: chosen in the program (`return

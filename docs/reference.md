@@ -2602,7 +2602,9 @@ $ kukel run producer.kkl
 sent 3
 ```
 
-The program's `main` is a task too, number 0. The
+A task is cheap: one that waits takes about 1.3 KB, so a program can
+have a hundred thousand of them. The program's `main` is a task too,
+number 0. The
 other tasks run only while `main` waits, or after `main` has returned when
 the program waits for them: `return task::wait();` (or `return
 task::wait(code);`) in `main`, or `kukel run -tasks wait`. Without that,

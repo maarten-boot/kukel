@@ -302,9 +302,11 @@ func newChan(env value.Env, args []value.Value) (value.Value, error) {
 }
 
 // add puts w in q, first dropping the waits that are over (alt leaves its
-// wait in every channel it waited on).
+// wait in every channel it waited on) when q is full: so each wait is
+// looked at about once (a look at every add made 100 000 tasks waiting on
+// one channel take a minute).
 func add(q []waiter, w waiter) []waiter {
-	if len(q) >= 16 {
+	if len(q) >= 16 && len(q) == cap(q) {
 		live := q[:0]
 		for _, x := range q {
 			if x.t.Waiting(x.seq) {
