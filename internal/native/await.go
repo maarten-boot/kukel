@@ -12,9 +12,8 @@ import (
 //
 //	v, err := native.Await(env, busy, func() (value.Value, error) { ... }, drop)
 //
-// When the program has no other task (or the wait is inside a call from
-// Go, where a task cannot park), Await calls fn at once, as a plain wait
-// (Wait). Else the task parks: fn runs on a goroutine of its own, the
+// When the program has no other task, Await calls fn at once, as a plain
+// wait (Wait). Else the task parks: fn runs on a goroutine of its own, the
 // other tasks run meanwhile, and Await returns the VM's ErrPark, which the
 // Go function returns as it is. When fn is done, the task runs its call
 // again: the Go function is called again with the same arguments, and

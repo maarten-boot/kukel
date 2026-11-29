@@ -2773,6 +2773,22 @@ ran tasks has the label `task`, the function its task runs (`main` for
 `-tags`. The profiler's call tree has a root per interpreter and function
 of its tasks, so the label costs nothing per frame.
 
+*As built, step 5* (2026-11-29, branch `callback-waits`; the user chose
+this of three ways): a task inside a call from Go (a `sort` comparator, a
+generator's `next()`, an event handler, `Env.Call`, a Go function that Go
+calls) **waits in place**, as main always did: it runs the other tasks on
+top of its Go stack until its turn comes (`waitHere`, vm.md §4.15). No
+`TypeError` any more, no goroutines (tk stays on the main thread), and
+nothing on the paths that do not wait (measured: fib, closure and method
+calls, and a `sort` with a comparator, within the host's noise). The
+limit: the Go stacks nest, so a task woken while another waits in place
+above it goes on only after that wait; if the upper wait could end only
+through it, the upper one gets a `DeadlockError` naming it. Not taken: a
+goroutine per such wait (any order, but the VM would move between
+goroutines: tk and the Go API would break) and rewriting the built-ins in
+Kukel (only those, slower sorts, handlers still refused). `FuzzScheduler`
+now also receives inside `sort` comparators.
+
 ### 16.1 Background
 
 Compared with Dis (Inferno): Dis is a memory-to-memory machine with typed
@@ -2848,7 +2864,8 @@ other tasks (also used by the "wait" option of 16.5).
 5. **Callbacks from Go** (`sort`'s comparator, `Env.Call`): a nested
    execution on the Go stack cannot be parked, so a wait inside it is a
    `TypeError` ("cannot wait inside a callback from Go"). Later the
-   prelude may define such built-ins in Kukel.
+   prelude may define such built-ins in Kukel. *(As built later: such a
+   task waits in place, see "As built, step 5" above.)*
 6. The debugger lists tasks and switches between them; the profiler labels
    them as it labels workers; the step limit counts all tasks; `exit` and
    cancellation end all of them.

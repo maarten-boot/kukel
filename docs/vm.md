@@ -658,23 +658,33 @@ delivered. So no instruction needs to know about waiting, and a wait in a
 `for` loop over a generator written in Go (a channel's `iter`) works the
 same way through `ITER_NEXT`.
 
-A wait is possible only from the instructions of a thread's outermost
-execution (`thread.execs` is 1, and no call from Go into Kukel is between:
-`thread.calls`): a Go function that called Kukel code (`sort`, a
-generator's `next()`) would have to wait too. There it is a `TypeError`.
+A task leaves its execution at a park (`ErrPark` goes up to `runTask`)
+only from the instructions of its thread's outermost execution
+(`thread.execs` is 1, and no call from Go into Kukel is between:
+`thread.calls`; `unwinds`). Elsewhere a Go function under it would lose
+its place: main (whose caller is Go), and any task inside a call from Go
+(a `sort` comparator, a generator's `next()`, an event handler,
+`Env.Call`; also a Go function that Go calls, in `call`). Such a task
+**waits in place** (`waitHere`): its `execute` (or `call`) runs the other
+tasks itself (`runTask`, each in an `execute` of its own thread that
+returns at its next park) until the task is woken and its turn comes,
+then runs its call instruction again. With no ready task, it waits for the
+first timer or the end of an `Await` (below); with neither, its wait ends
+in a `DeadlockError`. A fatal exception in a task (exit, the step limit,
+cancellation) ends the waiting one too.
 
-The scheduler runs inside the main thread's outermost `execute`: when main
-parks, `execute` runs the other tasks (`runTask`, each in an `execute` of
-its own thread that returns at its next park) until main is woken, then
-runs main's call instruction again. With no ready task, it waits for the
-first timer or the end of an `Await` (below); with neither, main gets a
-`DeadlockError`. A fatal exception in a task (exit, the step limit,
-cancellation) ends main too.
+The Go stacks of tasks that wait in place nest: one woken while another
+waits in place above it can run again only after that other's wait has
+ended. Until then the upper `waitHere` sets it aside (`Task.inPlace`), and
+puts it back at the front of the run queue when it returns; if nothing
+else can run, the upper task's wait ends in a `DeadlockError` that names
+the tasks under it. That takes two tasks waiting inside calls from Go at
+once; main counts as one (it always waits in place, at the bottom).
 
 **Waits of Go functions** (`time::sleep`, `readline`, ...) go through
 `native.Await(env, busy, fn, drop)`, which the VM implements
-(`internal/vm/await.go`). With no other task (or where the task cannot
-park), `fn` runs at once, as before. Else the task parks and `fn` runs on
+(`internal/vm/await.go`). With no other task, `fn` runs at once, as
+before. Else the task parks and `fn` runs on
 a goroutine; its end goes through a channel (`VM.async`) to the
 scheduler, which takes it while it switches tasks (`poll`) or waits for it
 when no task is ready (`idle`), and wakes the task. `fn` must not touch

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/maarten-boot/kukel/internal/bytecode"
@@ -28,9 +29,16 @@ import (
 //
 // The main thread (the program's, where Go calls in) is a task too
 // (task 0, "main"). Other tasks run only while it waits or yields, and,
-// with WaitTasks or task::wait(), when it ends. A wait inside a call
-// from Go (a sort comparator, a generator's next(), Env.Call) cannot park,
-// since its Go caller would have to wait too: it is a TypeError.
+// with WaitTasks or task::wait(), when it ends.
+//
+// A task that cannot leave its instruction, because Go functions are on
+// the Go stack under it (main, whose caller is Go; a sort comparator, a
+// generator's next(), an event handler, Env.Call), waits in place
+// (waitHere): it runs the other tasks itself, on top of its Go stack,
+// until its turn comes. A task that waits in place under another can run
+// again only when that one's wait has ended (the Go stacks nest): until
+// then it is set aside, and if nothing else can run, the upper one's wait
+// ends in a DeadlockError.
 
 // ErrPark is what a Go function returns after Park: the task waits.
 var ErrPark = native.ErrPark
@@ -67,6 +75,7 @@ type Task struct {
 	cancel   bool        // Cancel asked; its next wait gives a CancelledError
 	sampled  bool        // the profiler counted it (Profiler.Tasks)
 	waitsAll bool        // main waits in task::wait() for all other tasks
+	inPlace  bool        // waits in place (waitHere), under the running task
 
 	// Obj is the Kukel object of the task (set by the module task).
 	Obj value.Value
@@ -169,6 +178,16 @@ func (t *Task) Name() string { return t.name }
 // Done reports whether the task has ended.
 func (t *Task) Done() bool { return t.state == taskDone }
 
+// pushFront puts ts, which are ready, at the front of the run queue, in
+// their order.
+func (s *sched) pushFront(ts []*Task) {
+	if len(ts) == 0 {
+		return
+	}
+	s.runq = append(slices.Clone(ts), s.runq[s.head:]...)
+	s.head = 0
+}
+
 func (s *sched) push(t *Task) {
 	t.state = taskReady
 	if s.head > 0 && s.head == len(s.runq) {
@@ -190,15 +209,13 @@ func (s *sched) pop() *Task {
 	return nil
 }
 
-// canPark reports whether the running task may wait here: only when the
-// Go function was called by an instruction of the task's outermost
-// execution, with no Go function between (see thread.execs).
-func (vm *VM) canPark() error {
+// unwinds reports whether a wait of the running task leaves the Go stack
+// (ErrPark goes up to runTask): only when the Go function was called by
+// an instruction of the outermost execution of a task other than main,
+// with no Go function between (see thread.execs). Else it waits in place.
+func (vm *VM) unwinds() bool {
 	th := vm.th
-	if th.execs != 1 || th.calls != th.entryCalls {
-		return value.Errorf(value.TypeError, "cannot wait inside a call from Go (a sort comparator, a generator's next(), a callback): only a task's own code can wait")
-	}
-	return nil
+	return th != vm.root && th.execs == 1 && th.calls == th.entryCalls
 }
 
 // Park makes the running task wait, and gives the number of this wait,
@@ -207,9 +224,6 @@ func (vm *VM) canPark() error {
 // instead.
 func (vm *VM) Park() (uint64, error) {
 	t := vm.CurrentTask()
-	if err := vm.canPark(); err != nil {
-		return 0, err
-	}
 	if t.cancel {
 		t.cancel = false
 		return 0, vm.cancelled(t)
@@ -409,21 +423,33 @@ func (vm *VM) runTask(t *Task) error {
 	return nil
 }
 
-// schedule runs the other tasks while main waits, until main is woken (its
-// turn comes). When nothing can run and no timer is set, nothing could
-// wake main: a DeadlockError in main.
-func (vm *VM) schedule() error {
+// waitHere runs the other tasks while the running task waits in place
+// (see the top of this file: main, or a task inside a call from Go),
+// until it is woken and its turn comes; the instruction it waits at then
+// runs again. Tasks that wait in place under it are set aside until it
+// returns. When nothing can run and no timer is set, nothing could wake
+// it: a DeadlockError in its wait.
+func (vm *VM) waitHere() error {
 	s := vm.tasks()
-	main := s.main
+	me := vm.CurrentTask()
+	me.inPlace = true
+	var under []*Task // woken, but waiting in place under me
+	defer func() {
+		me.inPlace = false
+		s.pushFront(under)
+	}()
 	for {
 		vm.poll()
 		t := s.pop()
-		if t == main {
-			main.state = taskRunning
-			main.th.armed = main.woken
+		switch {
+		case t == me:
+			me.state = taskRunning
+			me.th.armed = me.woken
 			return nil
-		}
-		if t != nil {
+		case t != nil && t.inPlace:
+			under = append(under, t)
+			continue
+		case t != nil:
 			if err := vm.runTask(t); err != nil {
 				return err
 			}
@@ -435,12 +461,25 @@ func (vm *VM) schedule() error {
 			}
 			continue
 		}
-		if main.state == taskParked {
-			vm.Wake(main, main.seq, value.NilValue, vm.deadlock())
+		if me.state == taskParked {
+			vm.Wake(me, me.seq, value.NilValue, vm.deadlockOver(me, under))
 			continue
 		}
-		return nil // (main is not waiting: nothing to do)
+		return nil // (me is not waiting: nothing to do)
 	}
+}
+
+// deadlockOver is the DeadlockError of me, which waits in place, when
+// nothing can run but the tasks under it.
+func (vm *VM) deadlockOver(me *Task, under []*Task) error {
+	if len(under) == 0 {
+		return vm.deadlock()
+	}
+	names := make([]string, len(under))
+	for i, t := range under {
+		names[i] = fmt.Sprintf("%d (%s)", t.id, t.name)
+	}
+	return value.Errorf("DeadlockError", "task %d (%s) waits inside a call from Go, and the tasks that could run (%s) wait in calls from Go under it: they go on only after its wait", me.id, me.name, strings.Join(names, ", "))
 }
 
 func (vm *VM) deadlock() error {

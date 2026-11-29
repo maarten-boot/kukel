@@ -14,9 +14,8 @@ func (vm *VM) Await(busy *native.Busy, fn func() (value.Value, error), drop func
 		return v, err // fn is done (or the task was cancelled)
 	}
 	s := vm.sched
-	if s == nil || s.live == 0 && s.pending == 0 || vm.canPark() != nil {
-		// No other task could run meanwhile (or the task cannot park
-		// here, inside a call from Go): wait as before.
+	if s == nil || s.live == 0 && s.pending == 0 {
+		// No other task could run meanwhile: wait as before.
 		if busy != nil && busy.Held() {
 			return value.NilValue, value.Errorf(value.ValueError, "the resource is in use: a task waits for it")
 		}

@@ -13,8 +13,9 @@ import (
 )
 
 // The scheduler under fuzzing (docs/future.md §16.7): the bytes make a
-// program of tasks that send, receive, close, alt, pass, sleep, cancel,
-// join and spawn on a few channels, each step in a try that notes what it
+// program of tasks that send, receive (also inside a sort comparator, where
+// a task waits in place), close, alt, pass, sleep, cancel, join and spawn
+// on a few channels, each step in a try that notes what it
 // did. Checked: the program ends (no hang), only as it may (nil, a
 // DeadlockError, the step limit), the same way twice (the scheduler is
 // deterministic), and each channel delivers only values sent on it, each
@@ -95,7 +96,7 @@ func schedulerProgram(data []byte) (string, bool) {
 		c := (op / 16) % nChans
 		ch := fmt.Sprintf("chans[%d]", c)
 		v := me*1000 + k
-		switch op % 10 {
+		switch op % 11 {
 		case 0:
 			return fmt.Sprintf(`println(me, "s", %d, %d); %s->send(%d);`, c, v, ch, v)
 		case 1:
@@ -118,6 +119,8 @@ func schedulerProgram(data []byte) (string, bool) {
 			return fmt.Sprintf("tasks[%d]->join();", (op/16)%nTasks)
 		case 8:
 			return fmt.Sprintf(`local n = 0; for (local x in %s) { println(me, "f", %d, x); if (++n == 2) break; }`, ch, c)
+		case 10: // a wait in place, inside a call from Go
+			return fmt.Sprintf(`sort([2, 1], fn(x, y) { println(me, "r", %d, %s->recv()); return x < y; });`, c, ch)
 		default:
 			leaves++
 			w := leaves*1000 + k

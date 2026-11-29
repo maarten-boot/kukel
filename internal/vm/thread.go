@@ -15,11 +15,12 @@ type thread struct {
 	loops       []*generator // the generators of the handlers of for-each loops (handler.loop)
 	loopClosing int          // catch is closing the generators of loops an exception leaves
 
-	// Where a task may wait (canPark): execs counts the executions running
-	// on the thread (execute), calls the calls from Go into Kukel (call);
-	// entryCalls is calls when the outermost execution began. A wait is
-	// possible only from that execution's own instructions: execs == 1 and
-	// calls == entryCalls.
+	// How a task waits (unwinds): execs counts the executions running on
+	// the thread (execute), calls the calls from Go into Kukel (call);
+	// entryCalls is calls when the outermost execution began. A wait
+	// leaves the Go stack only from that execution's own instructions
+	// (execs == 1 and calls == entryCalls); elsewhere the task waits in
+	// place.
 	execs, calls, entryCalls int
 	task                     *Task // the task whose thread this is (nil until tasks are used)
 

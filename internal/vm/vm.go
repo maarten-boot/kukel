@@ -676,7 +676,13 @@ func (vm *VM) call(fn value.Value, args []value.Value) (value.Value, error) {
 		vm.th.sp++
 	}
 	depth := len(vm.th.frames)
-	if err := vm.callValue(len(args)); err != nil {
+	err := vm.callValue(len(args))
+	for err == ErrPark { // a Go function called from Go waits: in place (task.go), then again
+		if err = vm.waitHere(); err == nil {
+			err = vm.callValue(len(args))
+		}
+	}
+	if err != nil {
 		vm.th.sp = sp0
 		th.calls--
 		return value.NilValue, vm.wrap(err)
@@ -1316,12 +1322,12 @@ func (vm *VM) execute(stopDepth int) (value.Value, error) {
 			return r, nil
 		}
 		if err == ErrPark { // the task waits (task.go), at the instruction that called the Go function
-			if th != vm.root {
+			if vm.unwinds() {
 				th.execs--
 				return value.NilValue, ErrPark // to runTask
 			}
-			if err = vm.schedule(); err == nil {
-				continue // main's turn: the instruction runs again
+			if err = vm.waitHere(); err == nil {
+				continue // its turn: the instruction runs again
 			}
 		}
 		if err == errGenReturn { // YIELD, or GENERATOR in the first frame (genOp)

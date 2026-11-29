@@ -2609,12 +2609,18 @@ task::wait(code);`) in `main`, or `kukel run -tasks wait`. Without that,
 the program ends when `main` returns, and the tasks still running end with
 it.
 
-A wait is possible in the code of a task (and of `main`), and in the step
-of a generator that a `for` loop runs, but not inside a function that Go
-code called: a `sort` comparator, a generator's `next()`, an event
-handler; there it is a `TypeError`. When every task waits and nothing
-(no timer, no input or connection on its way) can wake them, the waiting
-`main` gets a `DeadlockError`.
+A task (and `main`) may wait anywhere: in its own code, in a generator,
+and inside a function that Go code called (a `sort` comparator, a
+generator's `next()`, an event handler, the function of `fs::walk`). Such
+a function's Go caller keeps its place on the Go stack, which the tasks
+share: a task waiting inside one runs the other tasks on top of it, so a
+task that waits inside a call from Go *under* it, and is woken, goes on
+only after the upper one's wait ends. When that upper wait could end only
+through the tasks under it, it is a `DeadlockError` (it takes two tasks
+waiting inside calls from Go at once, `main` counting as one, since its
+caller is Go). When every task waits and nothing (no timer, no input or
+connection on its way) can wake them, the waiting `main` gets a
+`DeadlockError`.
 
 The functions of other modules that wait do so as a task does, so the
 other tasks run meanwhile: `time::sleep`; `readline`, and `readline` and
@@ -2624,8 +2630,8 @@ other tasks run meanwhile: `time::sleep`; `readline`, and `readline` and
 `pipe`, a program's `wait`); `worker` (`receive`, `wait`); `zmq`
 (`connect`, `send`, `receive`, `poll`, the linger of `close`); `term::key`;
 a file's `lock` and opening a FIFO; a `p9` client (in a program that has
-no `p9::Tree` of its own); and `events::run()` (its handlers are calls
-from Go, so they cannot wait). What a task waited for when it is cancelled
+no `p9::Tree` of its own); and `events::run()` (its handlers may wait
+too, in place). What a task waited for when it is cancelled
 is not lost: a line, data or a key read goes to the next read, a
 connection accepted to the next `accept`, a message received to the next
 `receive`. These still hold up all tasks until they are done: `tk`'s

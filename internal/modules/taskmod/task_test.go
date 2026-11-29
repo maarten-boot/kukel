@@ -138,13 +138,39 @@ main() {
     task::spawn(fn() { for (local i = 0; i < 3; i++) { c->send(i * 10); task::pass(); } });
     for (local x in g(c)) println(x);
 }`, "0\n10\n20\n", 0},
-		{"waits again after a refused one", `
+		{"wait in a sort comparator", `
 main() {
-    for (local i = 0; i < 3; i++) {
-        try { sort([2, 1], fn(a, b) { task::pass(); return a < b; }); } catch (e) { println(e->kind); }
-    }
-    println(task::spawn(fn() { task::pass(); return 1; })->join());
-}`, "TypeError\nTypeError\nTypeError\n1\n", 0},
+    local c = task::chan();
+    task::spawn(fn() { for (local i = 0; i < 3; i++) { println("tick", i); c->send(i); } });
+    local v = [3, 1, 2];
+    sort(v, fn(a, b) { println("cmp", c->recv()); return a < b; });
+    println(v);
+}`, "tick 0\ntick 1\ncmp 0\ncmp 1\ntick 2\ncmp 2\n[1, 2, 3]\n", 0},
+		{"wait in a generator's next()", `
+g(c) { while (true) yield c->recv(); }
+main() {
+    local c = task::chan();
+    task::spawn(fn() { c->send(7); c->send(8); });
+    local it = g(c);
+    println(it->next(), it->next());
+}`, "7 8\n", 0},
+		{"wait in a task inside a call from Go", `
+main() {
+    local c = task::chan();
+    local t = task::spawn(fn() { local v = [2, 1]; sort(v, fn(a, b) { return c->recv() < 0 || a < b; }); return v; });
+    task::spawn(fn() { c->send(1); println("sent"); });
+    println(t->join());
+}`, "sent\n[1, 2]\n", 0},
+		{"a wait in place over another", `
+main() {
+    local c1 = task::chan(), c2 = task::chan();
+    local a = task::spawn(fn() { sort([2, 1], fn(x, y) { println("a got", c1->recv()); return x < y; }); println("a done"); });
+    local b = task::spawn(fn() {
+        try { sort([2, 1], fn(x, y) { return c2->recv(); }); } catch (e) { println(e->message); }
+    });
+    task::spawn(fn() { c1->send(1); println("sent to a"); });
+    a->join(); b->join();
+}`, "sent to a\ntask 2 (main/fn@6) waits inside a call from Go, and the tasks that could run (1 (main/fn@5)) wait in calls from Go under it: they go on only after its wait\na got 1\na done\n", 0},
 		{"many tasks", `
 main() {
     local ts = [];
@@ -168,8 +194,7 @@ func TestTaskErrors(t *testing.T) {
 	tests := []struct{ name, src, want string }{
 		{"deadlock of main", `main() { task::chan()->recv(); }`, "DeadlockError: main waits, and there is no other task that could wake it"},
 		{"deadlock of all", `main() { local c = task::chan(); task::spawn(fn() { c->recv(); }); c->recv(); }`, "DeadlockError: all tasks wait, and nothing can wake them (1 besides main)"},
-		{"wait in a sort comparator", `main() { sort([3, 1, 2], fn(a, b) { task::pass(); return a < b; }); }`, "TypeError: cannot wait inside a call from Go"},
-		{"wait in next()", `g() { yield task::chan()->recv(); } main() { g()->next(); }`, "TypeError: cannot wait inside a call from Go"},
+		{"wait in next() for nothing", `g() { yield task::chan()->recv(); } main() { g()->next(); }`, "DeadlockError: main waits, and there is no other task that could wake it"},
 		{"join itself", `main() { task::current()->join(); }`, "ValueError: task 0 (main) cannot join itself"},
 		{"wait outside main", `main() { task::spawn(fn() { task::wait(); })->join(); }`, "ValueError: task::wait: only main can wait for all tasks"},
 		{"spawn a value", `main() { task::spawn(3); }`, "TypeError: task::spawn: argument 1 must be a function, not int"},
@@ -604,4 +629,55 @@ func slowReader(s string, d time.Duration) io.Reader {
 		w.Close()
 	}()
 	return r
+}
+
+// Waits inside calls from Go (here, event handlers, in main and in a task;
+// one of them a Go function, task::sleep) wait in place: the other tasks
+// run meanwhile.
+func TestWaitsInHandlers(t *testing.T) {
+	for _, where := range []string{"main", "task"} {
+		t.Run(where, func(t *testing.T) {
+			src := `
+loop() {
+    events::after(0, fn() { time::sleep(0.05); println("handler slept"); });
+    events::after(0, task::sleep, 0.05);
+    events::run();
+    println("run done");
+}
+main(args) {
+    local tick = task::spawn(fn() { for (local i = 0; i < 3; i++) { println("tick", i); task::sleep(0.02); } });
+    if (args[0] == "main") loop(); else task::spawn(loop)->join();
+    tick->join();
+}`
+			out, err := runWithArgs(t, src, []string{where}, "events", "time")
+			if err != nil {
+				t.Fatal(err, out)
+			}
+			if i, j := strings.Index(out, "tick 1"), strings.Index(out, "handler slept"); i < 0 || j < 0 || i > j || !strings.Contains(out, "run done\n") {
+				t.Errorf("the ticks should run while the handler sleeps:\n%s", out)
+			}
+		})
+	}
+}
+
+// runWithArgs runs src (use task; and use names are added) with args for
+// main.
+func runWithArgs(t *testing.T, src string, args []string, uses ...string) (string, error) {
+	t.Helper()
+	head := "use task;\n"
+	for _, u := range uses {
+		head += "use " + u + ";\n"
+	}
+	p, err := kukel.CompileSource("t.kkl", head+src, kukel.CompileOptions{StandardModules: kukel.StandardModules()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	in, err := kukel.New(p, kukel.Options{Stdout: &out, Stderr: &out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	_, err = in.Run(args...)
+	return out.String(), err
 }
