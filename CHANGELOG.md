@@ -15,6 +15,26 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.12.0 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.11: programs and
+`.kkc` files work unchanged. More of the waits of v1.9.0 that held up
+all tasks let the other tasks run.
+
+- Let the other tasks run while they wait: `zmq::poll`, `term::key`,
+  a file's `lock`, opening a FIFO, and a `p9` client's calls (`dial`,
+  `read`, `write`, `stat` and the others) in a program that has no
+  `p9::Tree` of its own. A key read for a task cancelled meanwhile goes
+  to the next `key`. Q121.
+  - While a task waits in `zmq::poll`, a `receive` or another `poll` on
+    its sockets is a `ValueError`; while a task waits for a file's
+    `lock`, the file's other methods are.
+  - Calls of several tasks on one `p9` client take turns.
+- Still holding up all tasks: `tk`'s dialogs (they run on the process's
+  main thread, which is the interpreter's), and a `p9` client's calls in
+  a program with trees of its own (the trees' functions run while the
+  client waits). docs/reference.md, module `task`.
+
 ## v1.11.0 (2026-11-29)
 
 Syntax version 12 and bytecode format 13, as in v1.10: programs and
