@@ -76,7 +76,9 @@ caught RangeError: index 5 out of range for vector of length 3
   streams, temporary files, locks, directories), `json`, `net` (TCP
   connections, Unix sockets, TLS and UDP packets), `p9` (the 9P file protocol: a client,
   and a server of trees the program builds and of disk directories), `re`
-  (regular expressions), `strings` (a string builder), `time`, `tk`
+  (regular expressions), `strings` (a string builder), `task` (tasks that
+  run in turns in one interpreter, with channels between them: a server
+  with a task for each connection), `time`, `tk`
   (desktop windows with widgets, menus, dialogs and a canvas; in a kukel
   built with the tag `tk`), `term` (the terminal a key at a time, and its
   size), `toml` (configuration files), `utf8` (text by character instead of by byte),
@@ -175,12 +177,12 @@ machine as `kukel:dev` (`IMAGE=...` names it otherwise).
 
 | Command | What it does |
 |---|---|
-| `kukel run a.kkl b.kkl [-- args]` | compile the files as one program and run it |
+| `kukel run [-tasks wait\|end] a.kkl b.kkl [-- args]` | compile the files as one program and run it; `-tasks wait`: when `main` returns, wait for its tasks |
 | `kukel a.kkl [args]` | the same as `kukel run a.kkl -- args`: a script that starts with `#!/usr/bin/env kukel` runs as a command |
 | `kukel check a.kkl ...` | compile only and report the errors |
 | `kukel build [-o prog.kkc] a.kkl ...` | compile to a bytecode file |
 | `kukel build -module [-o m.kkc] m.kkl` | compile a module on its own; `use m;` finds `m.kkc` when there is no `m.kkl` |
-| `kukel exec prog.kkc [--] [args]` | run a bytecode file |
+| `kukel exec [-tasks wait\|end] prog.kkc [--] [args]` | run a bytecode file |
 | `kukel disasm prog.kkc` (or `a.kkl ...`) | show the bytecode |
 | `kukel fmt [-w \| -l] [-strict \| -vertical] [-linelength n] a.kkl ...` | format source files (indentation, spacing, a blank line before `if`, `for`, ...); `kukel fmt -` formats standard input; `-strict` also adds the braces a statement of `if`, `for`, ... lacks, puts every function on several lines, and puts one argument per line in a call with more than 3 arguments, and one item per line in a call, definition or vector or map literal on a line longer than `-linelength` (120); `-vertical` does that for every call, definition and literal with 2 or more |
 | `kukel debug a.kkl ... [-- args]` | run a program under the debugger (breakpoints, stepping, values; it also stops where an exception nothing catches is thrown) |
@@ -231,7 +233,7 @@ source ──lexer──▶ tokens ──parser──▶ syntax tree ──compi
 | `internal/token`, `internal/diag` | token kinds and source positions; the error type all stages share |
 | `internal/lexer`, `internal/parser`, `internal/ast` | source to syntax tree |
 | `internal/loader` | finds and reads the modules a program uses |
-| `internal/native`, `internal/modules/...` | modules written in Go (`db`, `encoding`, `events`, `fs`, `json`, `net`, `p9`, `re`, `strings`, `term`, `time`, `tk`, `toml`, `utf8`, `uuid`, `worker`, `zmq`) and native classes |
+| `internal/native`, `internal/modules/...` | modules written in Go (`db`, `encoding`, `events`, `fs`, `json`, `net`, `os`, `p9`, `process`, `re`, `strings`, `task`, `term`, `time`, `tk`, `toml`, `utf8`, `uuid`, `worker`, `zmq`) and native classes |
 | `internal/compiler` | name resolution, the language's rules, code generation |
 | `internal/bytecode` | instruction set, `.kkc` files, the verifier that checks loaded files |
 | `internal/vm` | the stack machine: calls, objects, closures, generators, exceptions (specified in [docs/vm.md](docs/vm.md)) |

@@ -201,7 +201,7 @@ func (d *cliFront) commands(m *vm.VM, frames []vm.DebugFrame) error {
 		case "tasks":
 			ts := m.TaskList()
 			if ts == nil {
-				fmt.Fprintln(d.msg, "no tasks (the program uses no module task)")
+				fmt.Fprintln(d.msg, "no tasks: the program has made none (task::spawn)")
 			}
 			for _, t := range ts {
 				mark, at := " ", ""

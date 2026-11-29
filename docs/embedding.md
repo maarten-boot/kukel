@@ -68,13 +68,13 @@ state, which last between calls.
 
 | Method | |
 |---|---|
-| `New(p, opts)` | A new interpreter. `Options`: `Stdout`, `Stderr` (nil: discarded), `Stdin` (nil: empty), `StepLimit`, `Program` (what `program()` gives, also in the workers of `worker::start`; `""` without it), `WaitTasks` (`Run` waits, when `main` returns, until the program's tasks of module `task` have ended, as `kukel run -tasks wait`). A `Stdout` with a `Flush() error` method (a `bufio.Writer`) is flushed before `eprint`, `readline` and the waits of modules (`time::sleep`, `events::run`, ...); a `Stderr` with one before those waits |
+| `New(p, opts)` | A new interpreter. `Options`: `Stdout`, `Stderr` (nil: discarded), `Stdin` (nil: empty), `StepLimit`, `Program` (what `program()` gives, also in the workers of `worker::start`; `""` without it), `WaitTasks` (`Run` waits, when `main` returns, until the program's tasks of module `task` have ended, as `kukel run -tasks wait`; not in workers, whose tasks end with the worker's function). A `Stdout` with a `Flush() error` method (a `bufio.Writer`) is flushed before `eprint`, `readline` and the waits of modules (`time::sleep`, `events::run`, ...); a `Stderr` with one before those waits |
 | `in.Run(args...)` | Runs `main` (with `args` as its vector of strings if it has a parameter) and gives the exit code (1 together with the error if the program fails) |
 | `in.Call(name, args...)` | Calls a top-level function (`"discount"`) or a module's (`"util::f"`, also private names such as `"util::_g"`, and `"json::encode"` of any Go module the program may use) and gives its result. Not reachable by name: static member functions (`"C::f"`) and built-ins (`"println"`): call a top-level function that calls them |
 | `in.CallValue(fn, args...)` | Calls a function value, such as a callback a Go function received |
 | `in.Global(name)` | The value of a global variable, function or class (also a module's). Constants (`const`) and static data members are not globals: an error names them as missing |
 | `in.RunContext(ctx, ...)`, `in.CallContext(ctx, ...)` | The same, stopped when `ctx` ends (section 5) |
-| `in.Close()` | Ends the interpreter: cancels the workers it started that still run and drops their later output, and writes out and closes the files the program opened (`fs::open`) and did not close (a failure to write one out is lost: a program that must know closes its files; the files of workers still running are not written out); calls afterwards give an error |
+| `in.Close()` | Ends the interpreter: cancels the workers it started that still run and drops their later output, writes to `Stderr` the exceptions that ended tasks nobody joined (module `task`), stops the waits of Go functions that tasks left behind, and writes out and closes the files the program opened (`fs::open`) and did not close (a failure to write one out is lost: a program that must know closes its files; the files of workers still running are not written out); calls afterwards give an error |
 
 The global initializers run once, before the first `Run`, `Call` or
 `Global` (and count against that call's step budget). If they throw an
@@ -352,7 +352,8 @@ opts := kukel.CompileOptions{
   cancelled request) with a `"CancelledError"`, also for a call a Go function
   makes back into Kukel. The program stops at its next step; Go functions
   that wait (`time::sleep`, `worker` `receive` and `wait`, `events::run`,
-  `zmq` `receive`, `poll`, `send` and `connect`, `p9` calls, `db` queries)
+  `zmq` `receive`, `poll`, `send` and `connect`, `p9` calls, `db` queries,
+  and the waits of module `task`: `join`, `recv`, `task::sleep`, ...)
   return at once. A `zmq::Socket` whose `send` or `connect` is cancelled is
   closed (zmq4 cannot take back a message it waits to send). Workers started during the call are cancelled if `ctx`
   ends while the call runs; `in.Close()` cancels the ones that outlive it.

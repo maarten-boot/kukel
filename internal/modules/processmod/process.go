@@ -195,6 +195,11 @@ func runJob(env value.Env, argvs [][]string, o options) (value.Value, error) {
 		j.waitFor(done, nil)
 		return j.result(), nil
 	}, nil) // (a task cancelled meanwhile: the job runs to its end, its result is dropped)
+	if err != nil && err != native.ErrPark {
+		// The task could not wait (it was cancelled before): fn never ran,
+		// so the job, started already, is waited for here.
+		go j.waitFor(done, nil)
+	}
 	if err == nil {
 		err = env.Err()
 	}

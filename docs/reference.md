@@ -235,7 +235,7 @@ the program ended (exit code 0)
 | `print expression` (`p`) | The value of an expression without side effects: literals, names (a variable (parameter, local, captured), `this`, a data member of `this`, a static data member (`count` in a member function of its class, `C::count` anywhere), or a global (`count`, `util::count`; in a function of a module its own globals come first)), the operators, `?:`, indexing and members (`p v[i] + 1`, `p m["key"]`, `p this->items`, `p n > 0 ? "yes" : "no"`). Calls, assignments, `++`/`--`, `new` and function literals are refused: they could change the program. Constants (`const`) are not found: the compiler puts their values into the code. A long value is shortened: at most 100 elements of a vector or map and about 1000 characters, `…` for the rest; a byte of a string that is not part of valid UTF-8 shows as `\xNN` |
 | `locals` | The variables of the frame: `this` in a member function, captured variables, then the parameters and locals in scope (of two with one name, the later one is the one the code sees). Static data members are not listed: `print` them |
 | `backtrace` (`bt`), `frame n` | The calls, innermost first; look at frame `n` (for `print`, `locals`, `list` and `break line`). In a program with tasks, the calls of the task that runs, named first (`task 1 (worker):`) |
-| `tasks` | The tasks of module `task` that have not ended, and where each is: `*1 worker: running, in busy (p.kkl:3)`, ` 0 main: waiting, in main (p.kkl:17)`, ` 2 worker: not started`; the running one is marked `*` |
+| `tasks` | The tasks of module `task` that have not ended, and where each is: `*1 worker: running, in busy (p.kkl:3)`, ` 0 main: waiting, in main (p.kkl:17)`, ` 3 worker: ready, in busy (p.kkl:3)`, ` 2 worker: not started`; the running one is marked `*` |
 | `list [line]` (`l`) | The source around the current line, or around `line` |
 | `quit` (`q`) | End the program, with exit code 0 (also the end of the input) |
 | `help` (`h`) | The commands |
@@ -1370,7 +1370,8 @@ Kinds of runtime errors:
 | `DBError` | an error the database reports: SQL that is not valid, a broken constraint (UNIQUE, CHECK, FOREIGN KEY), a database that cannot be opened |
 | `NetError` | a network problem in `net`, `zmq` or `p9`: an address that cannot be bound, listened on or reached, a server that does not answer, a connection that is lost, a message that cannot be sent or received |
 | `HostError` | a function of a Go program that embeds Kukel failed ([embedding.md](embedding.md)) |
-| `CancelledError` | the Go program that runs Kukel stopped it (a time limit); cannot be caught |
+| `CancelledError` | a task was cancelled (`t->cancel()`, module `task`): it can be caught, and `finally` blocks run; or the Go program that runs Kukel stopped it (a time limit): then it cannot be caught |
+| `DeadlockError` | a task (or `main`) waits for something that nothing can give it any more (module `task`); it can be caught |
 | `StepLimitError` | the step limit set by a Go program that runs Kukel was reached; cannot be caught |
 | `InternalError` | a damaged `.kkc` file that the loader's checks did not catch (should not happen) |
 
@@ -2621,9 +2622,14 @@ task that waits inside a call from Go *under* it, and is woken, goes on
 only after the upper one's wait ends. When that upper wait could end only
 through the tasks under it, it is a `DeadlockError` (it takes two tasks
 waiting inside calls from Go at once, `main` counting as one, since its
-caller is Go). When every task waits and nothing (no timer, no input or
-connection on its way) can wake them, the waiting `main` gets a
-`DeadlockError`.
+caller is Go). Other tasks may change what such a function works on
+while it waits: a `sort` whose comparator waits sorts the vector as it
+was, and puts the result back over what they changed meanwhile. When
+every task waits and nothing (no timer, no input or connection on its
+way) can wake them, the waiting `main` gets a `DeadlockError`; after
+`main` has returned (`-tasks wait`), the program ends with it. A wait
+with a time (`task::sleep(inf)`, a long `alt` timeout) counts as
+something that can wake: it is no deadlock.
 
 The functions of other modules that wait do so as a task does, so the
 other tasks run meanwhile: `time::sleep`; `readline`, and `readline` and
@@ -2637,7 +2643,13 @@ no `p9::Tree` of its own); and `events::run()` (its handlers may wait
 too, in place). What a task waited for when it is cancelled
 is not lost: a line, data or a key read goes to the next read, a
 connection accepted to the next `accept`, a message received to the next
-`receive`. These still hold up all tasks until they are done: `tk`'s
+`receive`. While a task waits for a file, a connection, a listener or a
+socket, what would get in its way is a `ValueError`: the file's other
+methods (but `readline`, `read` and `iter`; and while it waits for the
+file's `lock`, all but `lock`), `ondata`, `onconnect` and `onmessage`, a
+`zmq` `receive` or `poll` of a socket another task polls, and the reads
+of standard input other than `readline`. These still hold up all tasks
+until they are done: `tk`'s
 dialogs (they run on the process's main thread, which is the
 interpreter's), and a `p9` client's calls in a program that has trees of
 its own (the trees' functions run while the client waits). Two tasks
@@ -2650,28 +2662,29 @@ take turns: the second waits until the first has its data.
 | `task::current()` | The running task |
 | `task::pass()` | Lets the other ready tasks run first; the running task goes on after them (`yield` is a keyword) |
 | `task::sleep(seconds)` | The running task waits that long; the others run meanwhile (0: as `pass()`). A negative or `nan` time is a `ValueError` |
-| `task::chan([capacity])` | A new channel (`task::Chan`) that holds at most `capacity` values (0 to 2<sup>30</sup>; 0 if not given: a `send` waits until a task receives the value) |
-| `task::alt(chans [, timeout])` | Waits for the first value of any channel of the vector `chans`, and gives `[index, value]` (index from 0); a closed channel gives `[index, nil]` at once. With a `timeout` in seconds (`nil`: none), `[nil, nil]` when nothing came by then; 0 only looks |
+| `task::chan([capacity])` | A new channel (`task::Chan`) that holds at most `capacity` values (an int from 0 to 2<sup>30</sup>; 0 if not given: a `send` waits until a task receives the value) |
+| `task::alt(chans [, timeout])` | Waits for the first value of any channel of the vector `chans`, and gives `[index, value]` (index from 0); a closed channel gives `[index, nil]` at once; of several that are ready, the first in `chans` wins. With a `timeout` in seconds (`nil`: none), `[nil, nil]` when nothing came by then; 0 only looks. No channels and no timeout, or a negative timeout, is a `ValueError`; `chans` not a vector of channels a `TypeError` |
 | `task::wait([code])` | In `main`: waits until all other tasks have ended, then gives `code` (`nil` if not given), so that `return task::wait(code);` ends the program with that exit code. In another task a `ValueError` |
 
 | Member function | Description |
 |---|---|
 | `t->join()` | Waits until task `t` ends, and gives what its function returned; a task that ended with an exception throws that exception (the same `Error` object, with its trace) to each that joins it. A task cannot join itself (`ValueError`) |
-| `t->cancel()` | Cancels `t`: its next wait (or the one it is in) throws a `CancelledError`, which it may catch (its `finally` blocks run). A task that has not started ends without running; one that has ended stays as it is |
+| `t->cancel()` | Cancels `t`: its next wait (or the one it is in) throws a `CancelledError`, which it may catch (its `finally` blocks run). A task that has not started ends without running; one that has ended stays as it is. A task that ends with the `CancelledError` of its `cancel` is not reported as failed when nobody joins it |
 | `t->done()` | Whether `t` has ended |
 | `t->id()` | Its number: 0 for `main`, then 1, 2, ... in the order the tasks were made |
 | `t->name()` | The name of the function it runs (`main` for `main`) |
 | `c->send(v)` | Sends `v`: to a task waiting in `recv`, else into the channel if it has room, else waits until a task takes it. A `ValueError` on a closed channel (also for a sender waiting when it closes) |
 | `c->trysend(v)` | Sends `v` as `send` does if that need not wait (a task waits in `recv`, or the channel has room), and gives `true`; else `false`, and `v` is not sent. A `ValueError` on a closed channel |
-| `c->recv()` | The next value; waits for one. `nil` once the channel is closed and empty |
+| `c->recv()` | The next value; waits for one. `nil` once the channel is closed and empty (a `nil` sent is `nil` too: `closed()` or a `for` loop tells them apart) |
 | `c->close()` | No more values: the tasks waiting in `recv` get `nil`, and those waiting in `send` a `ValueError`. Values already in the channel can still be received. Closing again does nothing |
 | `c->closed()` | Whether the channel is closed |
 | `c->len()`, `c->cap()` | How many values it holds, and how many it can hold |
 | `c->iter()` | A generator of the values until the channel is closed and empty, for `for (local v in c)` |
 
 An exception that ends a task nobody joins is written to standard error
-when the program ends (`task 2 (worker) failed: ValueError: ...`); it does
-not end the program. `exit(code)`, the step limit and cancellation end
+when the program ends (`task 2 (worker) failed: ValueError: ...`; with
+the Go API, when the interpreter is closed); it does not end the
+program. `exit(code)`, the step limit and cancellation end
 the whole program, whichever task they happen in.
 
 A task prints as `task::Task(1 producer)`, a channel as `task::Chan(2/10)`

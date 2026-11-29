@@ -35,6 +35,7 @@ const (
 type generator struct {
 	obj   *value.ObjectObj
 	state genState
+	th    *thread // the thread its step runs on (while genRunning)
 
 	// A generator written in Kukel: the frame while it is suspended.
 	fn       *bytecode.Function
@@ -444,6 +445,10 @@ func (g *generator) finish() {
 func (vm *VM) resume(g *generator, closing bool, sent value.Value) (value.Value, bool, error) {
 	switch g.state {
 	case genRunning:
+		if g.th != vm.th && g.th != nil && g.th.task != nil {
+			t := g.th.task
+			return value.NilValue, false, value.Errorf(value.ValueError, "the generator %s is already running: task %d (%s) waits in its step", g.funcName(), t.id, t.name)
+		}
 		return value.NilValue, false, value.Errorf(value.ValueError, "the generator %s is already running (its own body asks it for a value)", g.funcName())
 	case genDone:
 		return value.NilValue, false, nil
@@ -453,7 +458,7 @@ func (vm *VM) resume(g *generator, closing bool, sent value.Value) (value.Value,
 			g.state = genDone
 			return value.NilValue, false, nil
 		}
-		g.state = genRunning
+		g.state, g.th = genRunning, vm.th
 		v, ok, err := g.next()
 		vm.disarm()
 		if g.state = genReady; err == ErrPark {
@@ -534,7 +539,7 @@ func (vm *VM) enterGenerator(g *generator) error {
 		vm.th.handlers = append(vm.th.handlers, h)
 	}
 	g.handlers, g.loops = g.handlers[:0], g.loops[:0]
-	g.state, g.started, g.closing = genRunning, true, false
+	g.state, g.started, g.closing, g.th = genRunning, true, false, vm.th
 	return nil
 }
 

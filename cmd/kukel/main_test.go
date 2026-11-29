@@ -1543,7 +1543,7 @@ main() {
 `), 0o644)
 	cmds := "tasks\nbreak busy\ncontinue\nbt\ntasks\nnext\nnext\nnext\nnext\nbt\nnext\nnext\ndelete\ncontinue\n"
 	want := "main at p.kkl:15\n   15      local ch = task::chan(10);\n" +
-		"(kdb) no tasks (the program uses no module task)\n(kdb) breakpoint 1 at p.kkl:3\n" +
+		"(kdb) no tasks: the program has made none (task::spawn)\n(kdb) breakpoint 1 at p.kkl:3\n" +
 		"(kdb) breakpoint 1, busy at p.kkl:3, task 1 (worker)\n    3      local s = 0;\n" +
 		"(kdb) task 1 (worker):\n*0 busy (p.kkl:3)\n 1 worker (p.kkl:9)\n" +
 		"(kdb)  0 main: waiting, in main (p.kkl:17)\n*1 worker: running, in busy (p.kkl:3)\n 2 worker: not started\n" +

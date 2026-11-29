@@ -2674,7 +2674,11 @@ VM; cooperative tasks; a module `task` first; an option for what happens
 when `main` returns. The register VM is a later, separate step. The open
 questions of 16.8 were all answered as proposed the same day. Step 1
 of 16.4 built (2026-11-28); step 2 left out (see *As built, step 2*);
-step 3 built (2026-11-28); step 4 part 1 built (2026-11-28).*
+step 3 built (2026-11-28); step 4 built (2026-11-28 and 29, in three
+parts); step 5 built (2026-11-29); step 6 built (the debuggers and the
+profiler, 2026-11-29). The "As built" paragraphs below each say what was
+so when that step was done: later ones may have changed it. Cross-check
+13 (2026-11-29) is at the end of 16.7.*
 
 *As built, step 1*: the value stack, `sp`, the frames, the try handlers
 and the generators of for-each loops (with `loopClosing`) are a `thread`
@@ -2705,7 +2709,7 @@ getting what woke it from `Resumed` (vm.md §4.15). Steps 4 and 6 are partly
 in: `task::sleep` waits on the scheduler's timers, and a channel's `iter`
 (a generator written in Go) may wait in a `for` loop; the other waiting Go
 functions (`time::sleep`, `readline`, the network) still block the whole
-interpreter. (4) `return task::wait(code);` is a plain function call:
+interpreter (until step 4). (4) `return task::wait(code);` is a plain function call:
 `task::wait` waits in main until all other tasks have ended, then gives
 `code`, so no special return value is needed (F-80). `kukel run -tasks
 wait|end` and `exec`, and `Options.WaitTasks` of the Go API, give the
@@ -2746,7 +2750,7 @@ lines for the next read, a connection for the next `accept`, a packet or
 message for the next `receive`. `events::run` is not part of the
 scheduler as 16.4 had it: its wait is an `Await`, and when it is called
 again it goes on as it was (a `stop()` that came meanwhile holds); its
-handlers, called from Go, cannot wait. Left as they are, holding up all
+handlers, called from Go, cannot wait (since step 5 they can). Left as they are, holding up all
 tasks: `zmq::poll` (it refuses a socket a task waits on), `term`'s keys
 (a key can be several bytes, read in steps), `tk`'s dialogs (the
 process's main thread), a file's `lock` and opening a FIFO, `p9`, and
@@ -2913,7 +2917,7 @@ the cheap wins (bounds checks in the loop, more superinstructions).
   channels, close, `for` over a channel, `join` of a failed task (the
   exception and its trace), `cancel`, deadlock detection, `sleep` and
   `alt` with timeouts, many tasks (10^5 spawned and joined), a wait inside
-  a `sort` comparator (the `TypeError`), the end/wait option of 16.5 in
+  a `sort` comparator (the `TypeError`; since step 5 a wait in place), the end/wait option of 16.5 in
   every combination, the step limit and cancellation across tasks.
 - Waiting Go functions: `readline` and `net` in a task while another runs.
 - Fuzzing: the scheduler under the step limit with random spawns and
@@ -2944,6 +2948,28 @@ those that were over (for `alt`): it does so now only when the list is
 full (0.1 s for 4·10^4, which took 7.4 s); and a task's stack started at
 64 values, 3 KB a waiting task: at 16 it is 1.3 KB, and 10^6 tasks
 spawned and joined take 1.8 s and 1.4 GB instead of 2.5 s and 3.2 GB.
+
+*Cross-check 13* (2026-11-29, branch `crosscheck-13`, TODO.md Q122):
+four independent reviews (tasks with the module waits; waits in place
+and the scheduler; the tools and the Go API; the documents). Fixed in
+code: a resource stayed held only until its `fn` ended, so a task that
+ran before the woken one could take a line meant for it (`readline` gave
+the woken one `""`) or reuse an `accept` (or UDP or zmq `receive`)
+already used, and wait for ever: now it is held until the woken task
+takes its end; a process started by a task already cancelled was never
+waited for; the timers of waits that were over kept the scheduler
+waiting (a deadlock was reported only when a cancelled sleep's time was
+up; `alt` with a long timeout in a loop kept a timer each); the timers
+of tasks waiting in place under a waiting one put off its
+`DeadlockError`; more than 16 waits of Go functions still running when
+the program ended left their goroutines blocked; the profiler counted a
+call that waited once more for its call again; a cancelled task nobody
+joined was reported as failed; the debuggers looked up a task by its
+number through all tasks. A generator that another task waits in now
+says so. The rest were documents (error kinds, the module lists, the
+`ValueError`s of resources in use, `alt`'s details, `Close` with tasks).
+Left, as designed: `main` always waits in place at the bottom, so a task
+that waits in place cannot go on with `main`'s help.
 
 ### 16.8 Open questions
 

@@ -36,10 +36,15 @@ func (vm *VM) Await(busy *native.Busy, fn func() (value.Value, error), drop func
 		busy.Hold()
 	}
 	s.pending++
-	done := vm.async
+	t.awaits++
+	done, ended := vm.async, vm.ended
 	go func() {
 		v, err := fn()
-		done <- awaited{t: t, seq: seq, busy: busy, v: v, err: err, drop: drop}
+		select {
+		case done <- awaited{t: t, seq: seq, busy: busy, v: v, err: err, drop: drop}:
+		case <-ended: // the program has ended (End): no one takes it (drop
+			// would touch the program's state off its goroutine)
+		}
 	}()
 	return value.NilValue, ErrPark
 }
@@ -55,22 +60,37 @@ type awaited struct {
 }
 
 // completed hands the end of an fn to its task (on the VM's goroutine),
-// and lets the tasks that waited for its resource try again. It gives the
-// task, or nil if it no longer waited for it.
+// and gives the task, or nil if it no longer waited for it. The task's
+// resource stays held until the task takes the end (disarm), so that no
+// other task uses the resource in between (and finds its state half
+// done: a line read but not taken, an accept not yet cleared); then the
+// tasks that waited for it try again. Without the task, it is freed now.
 func (vm *VM) completed(a awaited) (woken *Task) {
 	vm.sched.pending--
+	a.t.awaits--
 	if vm.Wake(a.t, a.seq, a.v, a.err) {
 		woken = a.t
-	} else if a.err == nil && a.drop != nil {
+		if a.busy != nil {
+			a.t.holds = a.busy
+		}
+		return woken
+	}
+	if a.err == nil && a.drop != nil {
 		a.drop(a.v) // the task was cancelled meanwhile
 	}
-	if a.busy != nil {
-		for _, w := range a.busy.Release() {
-			w := w.(waiter)
-			vm.Wake(w.t, w.seq, value.NilValue, native.ErrFreed)
-		}
+	vm.release(a.busy)
+	return nil
+}
+
+// release frees b and lets the tasks that waited for it try again.
+func (vm *VM) release(b *native.Busy) {
+	if b == nil {
+		return
 	}
-	return woken
+	for _, w := range b.Release() {
+		w := w.(waiter)
+		vm.Wake(w.t, w.seq, value.NilValue, native.ErrFreed)
+	}
 }
 
 // poll takes the ends of fns that have come, without waiting.
@@ -90,6 +110,7 @@ func (vm *VM) poll() {
 func (vm *VM) idle() error {
 	s := vm.sched
 	var expired <-chan time.Time
+	s.dropStale()
 	if len(s.timers) > 0 {
 		d := time.Until(s.timers[0].at)
 		if d <= 0 {

@@ -652,6 +652,9 @@ func poll(env value.Env, args []value.Value) (value.Value, error) {
 	}
 	elems := args[0].AsVector().Elems
 	socks := make([]*socket, len(elems))
+	// The call again after the wait: its sockets are still marked waited on
+	// until it takes what it waited for (native.Resumed).
+	v0, err0, again := native.Resumed(env)
 	for i, v := range elems {
 		switch {
 		case !Socket.Derived(v):
@@ -667,7 +670,7 @@ func poll(env value.Env, args []value.Value) (value.Value, error) {
 			return value.NilValue, a.Errorf(value.ValueError, "socket %d gives its messages to onmessage", i+1)
 		case sendOnly[s.kind]:
 			return value.NilValue, a.Errorf(value.ValueError, "socket %d is a %s socket, which cannot receive messages", i+1, s.kind)
-		case s.waitedOn():
+		case s.waitedOn() && !again:
 			return value.NilValue, a.Errorf(value.ValueError, "socket %d: a task is waiting for its messages", i+1)
 		}
 		socks[i] = s
@@ -678,11 +681,11 @@ func poll(env value.Env, args []value.Value) (value.Value, error) {
 			return value.NilValue, err
 		}
 	}
-	if v, err, again := native.Resumed(env); again { // the call again after the wait
-		if err != nil {
-			return value.NilValue, err // cancelled
+	if again {
+		if err0 != nil {
+			return value.NilValue, err0 // cancelled
 		}
-		return pollResult(env, elems, socks, v.Obj().(*polled))
+		return pollResult(env, elems, socks, v0.Obj().(*polled))
 	}
 	for i, s := range socks { // a message poll found earlier, not yet received
 		if s.got != nil {

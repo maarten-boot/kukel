@@ -159,8 +159,8 @@ and what all code of the program shares:
   (for the built-ins).
 
 Several VMs may run the same program image: everything a VM changes lives
-in the VM. A VM has one thread for now; tasks (docs/future.md §16) will
-give it more, run one at a time.
+in the VM. A VM has a main thread, and a thread for each task (module
+`task`, section 4.15), run one at a time.
 
 ### 4.2 Frames and the stack
 
@@ -673,7 +673,10 @@ tasks itself (`runTask`, each in an `execute` of its own thread that
 returns at its next park) until the task is woken and its turn comes,
 then runs its call instruction again. With no ready task, it waits for the
 first timer or the end of an `Await` (below); with neither, its wait ends
-in a `DeadlockError`. A fatal exception in a task (exit, the step limit,
+in a `DeadlockError`. Only timers and `Await`s that could make a task run
+count (`canWake`): not those of waits that are over (dropped from the
+timer heap as they come to its top, and all of them when the heap
+doubles: `WakeAt`), nor those of tasks waiting in place under it. A fatal exception in a task (exit, the step limit,
 cancellation) ends the waiting one too.
 
 The Go stacks of tasks that wait in place nest: one woken while another
@@ -692,8 +695,14 @@ a goroutine; its end goes through a channel (`VM.async`) to the
 scheduler, which takes it while it switches tasks (`poll`) or waits for it
 when no task is ready (`idle`), and wakes the task. `fn` must not touch
 what the program can reach. `busy` (`native.Busy`) makes a second task
-that wants the same resource (standard input) wait until the first's `fn`
-is done; `drop` gets a result whose task was cancelled meanwhile. What
+that wants the same resource (standard input) wait until the first has
+taken what its `fn` got: the resource stays held from the end of `fn`
+until the woken task's call takes the end (`Task.holds`, freed in
+`disarm`), so that no task runs in between on a resource whose state is
+half done (a line read but not taken, an accept not cleared). `drop`
+gets a result whose task was cancelled meanwhile. When the program ends
+(`End`), the ends still in the channel go to their `drop`, and an `fn`
+that ends later sends nothing (`VM.ended`). What
 woke a task holds only for the first Go call after the wake, the one that
 runs again (`thread.armed`; a function that must not redo what it did
 before its `Await`, such as starting a program, asks `native.Resumed`

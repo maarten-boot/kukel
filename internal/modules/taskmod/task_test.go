@@ -724,3 +724,134 @@ main() {
 		t.Errorf("%d bytes a waiting task, more than 2000 (it was 1267 with a stack of 16 values; 64, 3060)", per)
 	}
 }
+
+// A task whose wait has ended keeps its resource until it takes what it
+// waited for: another task that runs first (here, one busy when the wait
+// ended) waits its turn instead of taking the line, or using an accept
+// that was already used (cross-check 13: the other task got "" for
+// readline, and an accept that never ended).
+func TestResourceKeptUntilTaken(t *testing.T) {
+	busy := `
+spin() { local s = 0; for (local i = 0; i < 3000000; i++) s += i; task::pass(); }
+`
+	out, err := runWith(t, busy+`
+main() {
+    local got = {};
+    local a = task::spawn(fn() { got["a"] = readline(); });
+    local c = task::spawn(fn() { spin(); got["c"] = readline(); });
+    a->join(); c->join();
+    println(got["a"], got["c"]);
+}`, strings.NewReader("one\ntwo\n"))
+	if err != nil || out != "one two\n" {
+		t.Errorf("readline: %v, %q", err, out)
+	}
+	out, err = runWith(t, busy+`
+main() {
+    local l = net::listen("tcp://127.0.0.1:0");
+    local c1 = net::connect(l->endpoint(), 5);
+    time::sleep(0.2);
+    local a = task::spawn(fn() { return l->accept(5) != nil; });
+    local c = task::spawn(fn() { spin(); return l->accept(5) != nil; });
+    task::pass();
+    time::sleep(0.3);
+    local c2 = net::connect(l->endpoint(), 5);
+    println(a->join(), c->join());
+}`, nil, "net", "time")
+	if err != nil || out != "true true\n" {
+		t.Errorf("accept: %v, %q", err, out)
+	}
+}
+
+// The waits of Go functions still running when the program ends (more
+// than the 16 the VM's channel holds) leave no goroutine behind once the
+// interpreter is closed (cross-check 13: 24 of 40 blocked for ever).
+func TestNoGoroutinesLeftAfterEnd(t *testing.T) {
+	p, err := kukel.CompileSource("t.kkl", `use task;
+use time;
+main() {
+    for (local i = 0; i < 40; i++) task::spawn(fn() { time::sleep(0.1); });
+    task::pass();
+}`, kukel.CompileOptions{StandardModules: kukel.StandardModules()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := runtime.NumGoroutine()
+	in, err := kukel.New(p, kukel.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := in.Run(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond) // the sleeps end, with no one to take them
+	in.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := runtime.NumGoroutine(); n > before+2 {
+		t.Errorf("%d goroutines left (%d before)", n, before)
+	}
+}
+
+// Cross-check 13: the timer of a wait that is over keeps no one waiting
+// (a deadlock came only when a cancelled sleep's time was up); the timers
+// of tasks that wait in place under the waiting one do not put off its
+// DeadlockError; a cancelled task that nobody joins is not reported as
+// failed; alt with a long timeout in a loop still runs (its timers are
+// dropped as they go stale).
+func TestSchedulerCrossCheck13(t *testing.T) {
+	tests := []struct{ name, src, want string }{
+		{"stale timer", `
+main() {
+    local t = task::spawn(fn() { try { task::sleep(30); } catch (e) {} });
+    task::pass();
+    t->cancel();
+    t->join();
+    try { task::chan()->recv(); } catch (e) { println(e->kind); }
+}`, "DeadlockError\n"},
+		{"timers under a wait in place", `
+main() {
+    local c = task::chan(), done = task::chan();
+    task::spawn(fn() {
+        try { sort([2, 1], fn(a, b) { c->recv(); return a < b; }); } catch (e) { println(e->kind); }
+        done->close();
+    });
+    task::alt([done], 30); // main waits in place, under the task, with a timer
+}`, "DeadlockError\n"},
+		{"cancelled, not joined", `
+main() {
+    local t = task::spawn(fn() { task::sleep(30); });
+    local u = task::spawn(fn() { println("never"); });
+    u->cancel(); // before it starts
+    task::pass();
+    t->cancel(); // while it sleeps
+    task::pass();
+    println(t->done(), u->done());
+}`, "true true\n"},
+		{"a generator another task waits in", `
+g(c) { while (true) yield c->recv(); }
+main() {
+    local c = task::chan(), it = g(c);
+    local a = task::spawn(fn() { return it->next(); });
+    task::spawn(fn() { try { it->next(); } catch (e) { println(e->message); } });
+    task::spawn(fn() { c->send(7); });
+    println(a->join());
+}`, "the generator g is already running: task 1 (main/fn@6) waits in its step\n7\n"},
+		{"alt in a loop", `
+main() {
+    local c = task::chan(1);
+    for (local i = 0; i < 100000; i++) { c->send(i); task::alt([c], 3600); }
+    println("done");
+}`, "done\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := time.Now()
+			out, _, err := run(t, tt.src, kukel.Options{})
+			if err != nil || out != tt.want || time.Since(start) > 5*time.Second {
+				t.Errorf("%v after %v:\n%q\nwant\n%q", err, time.Since(start), out, tt.want)
+			}
+		})
+	}
+}

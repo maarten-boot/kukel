@@ -94,7 +94,8 @@ yield x;          local y = yield x;          yield from g;
 | `CompileError` | `worker::startfile` of a program that does not compile |
 | `StackOverflowError` | more than 10000 nested calls |
 | `HostError` | a Go function of the embedding program failed |
-| `StepLimitError`, `CancelledError` | the embedding program's limits (cannot be caught) |
+| `StepLimitError`, `CancelledError` | the embedding program's limits (cannot be caught); a `CancelledError` of `t->cancel()` (module `task`) can be |
+| `DeadlockError` | a task waits for something nothing can give it any more (module `task`) |
 | `InternalError` | a damaged `.kkc` file (should not happen) |
 
 ## The standard modules
@@ -106,6 +107,7 @@ yield x;          local y = yield x;          yield from g;
 | `time`, `uuid` | dates and times, identifiers | 15 |
 | `db` | SQLite, PostgreSQL, MySQL | 16 |
 | `events`, `worker` | the event loop, work in parallel | 17 |
+| `task` | tasks that take turns in one interpreter, with channels (not in this booklet yet: the reference, section `task`) | — |
 | `net`, `zmq`, `p9` | TCP and UDP, messages, files over the network | 18 |
 | `proc` (on `process`) | running other programs: pipelines, conversations, a shell when wanted (written in Kukel) | 19 |
 | `term` | the terminal a key at a time | 20 |

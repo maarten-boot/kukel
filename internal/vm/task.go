@@ -47,7 +47,7 @@ type taskState uint8
 
 const (
 	taskReady   taskState = iota // in the run queue
-	taskRunning                  // its thread is vm.th (or it waits for a task it runs, as main does)
+	taskRunning                  // its thread is vm.th (a task that waits in place, running others, is taskParked)
 	taskParked                   // waits for a Wake
 	taskDone                     // ended: result or err
 )
@@ -68,14 +68,17 @@ type Task struct {
 	joined  bool          // join has given result or err to someone
 	joiners []waiter      // tasks waiting in join
 
-	seq      uint64      // counts its waits: a wake for an older one is stale
-	woken    bool        // Wake delivered wakeV/wakeErr; Resumed takes them
-	wakeV    value.Value //
-	wakeErr  error       //
-	cancel   bool        // Cancel asked; its next wait gives a CancelledError
-	sampled  bool        // the profiler counted it (Profiler.Tasks)
-	waitsAll bool        // main waits in task::wait() for all other tasks
-	inPlace  bool        // waits in place (waitHere), under the running task
+	seq      uint64       // counts its waits: a wake for an older one is stale
+	woken    bool         // Wake delivered wakeV/wakeErr; Resumed takes them
+	wakeV    value.Value  //
+	wakeErr  error        //
+	cancel   bool         // Cancel asked; its next wait gives a CancelledError
+	sampled  bool         // the profiler counted it (Profiler.Tasks)
+	awaits   int          // fns of Await running for it (await.go)
+	asked    bool         // Cancel was called: its CancelledError is not a failure to report
+	waitsAll bool         // main waits in task::wait() for all other tasks
+	inPlace  bool         // waits in place (waitHere), under the running task
+	holds    *native.Busy // the resource of the Await that woke it, until it takes the end (completed)
 
 	// Obj is the Kukel object of the task (set by the module task).
 	Obj value.Value
@@ -93,11 +96,13 @@ type sched struct {
 	runq    []*Task
 	head    int // runq[head:] is the queue
 	timers  timerHeap
-	live    int                // tasks that have not ended, main not counted
-	pending int                // fns of Await running on goroutines (await.go)
-	alive   map[*Task]struct{} // the tasks that have not ended, main not counted (for TaskList)
-	nextID  int                //
-	failed  []*Task            // ended by an exception nobody joined (reported by End)
+	live    int           // tasks that have not ended, main not counted
+	pending int           // fns of Await running on goroutines (await.go)
+	alive   map[int]*Task // the tasks that have not ended, by id, main not counted (for TaskList)
+	inPlace []*Task       // the tasks that wait in place (waitHere), the innermost last
+	limit   int           // when timers holds this many, the stale ones go (WakeAt)
+	nextID  int           //
+	failed  []*Task       // ended by an exception nobody joined (reported by End)
 }
 
 type timer struct {
@@ -126,8 +131,9 @@ func (vm *VM) tasks() *sched {
 	if vm.sched == nil {
 		main := &Task{vm: vm, name: "main", th: vm.root, state: taskRunning, started: true}
 		vm.root.task = main
-		vm.sched = &sched{main: main, nextID: 1, alive: map[*Task]struct{}{}}
+		vm.sched = &sched{main: main, nextID: 1, alive: map[int]*Task{}}
 		vm.async = make(chan awaited, 16)
+		vm.ended = make(chan struct{})
 	}
 	return vm.sched
 }
@@ -149,7 +155,7 @@ func (vm *VM) Spawn(fn value.Value, args []value.Value) *Task {
 	t.th.task = t
 	s.nextID++
 	s.live++
-	s.alive[t] = struct{}{}
+	s.alive[t.id] = t
 	s.push(t)
 	return t
 }
@@ -273,13 +279,34 @@ func (vm *VM) disarm() {
 		th.armed = false
 		if t := th.task; t != nil {
 			t.woken, t.wakeV, t.wakeErr = false, value.NilValue, nil
+			if b := t.holds; b != nil {
+				t.holds = nil
+				vm.release(b)
+			}
 		}
 	}
 }
 
 // WakeAt wakes t from wait seq at time at, with v.
 func (vm *VM) WakeAt(t *Task, seq uint64, at time.Time, v value.Value) {
-	heap.Push(&vm.tasks().timers, timer{at: at, t: t, seq: seq, v: v})
+	s := vm.tasks()
+	if len(s.timers) >= max(s.limit, 64) {
+		// Drop the timers of waits that are over (a cancelled sleep, an alt
+		// that a channel ended), so that alt with a long timeout in a loop
+		// does not keep one each: as add does for wait lists.
+		s.timers = slices.DeleteFunc(s.timers, func(tm timer) bool { return !tm.t.Waiting(tm.seq) })
+		heap.Init(&s.timers)
+		s.limit = 2 * len(s.timers)
+	}
+	heap.Push(&s.timers, timer{at: at, t: t, seq: seq, v: v})
+}
+
+// dropStale drops the first timers while their waits are over, so that
+// they keep no one waiting for them (idle, and the deadlock checks).
+func (s *sched) dropStale() {
+	for len(s.timers) > 0 && !s.timers[0].t.Waiting(s.timers[0].seq) {
+		heap.Pop(&s.timers)
+	}
 }
 
 // Yield lets the other ready tasks run first: the running task goes to the
@@ -324,6 +351,7 @@ func (vm *VM) Join(t *Task) (value.Value, error) {
 // Cancel cancels t: a CancelledError in t at its next wait (at once if it
 // waits now). A task that has not started ends without running.
 func (vm *VM) Cancel(t *Task) {
+	t.asked = true
 	switch {
 	case t.state == taskDone:
 	case t.state == taskParked:
@@ -361,13 +389,13 @@ func (vm *VM) finish(t *Task, result value.Value, err *RuntimeError) {
 	t.state, t.result, t.err = taskDone, result, err
 	t.th, t.fn, t.args = nil, value.NilValue, nil
 	s.live--
-	delete(s.alive, t)
+	delete(s.alive, t.id)
 	for _, w := range t.joiners {
 		vm.Wake(w.t, w.seq, value.NilValue, nil)
 	}
 	t.joiners = nil
-	if err != nil && !t.joined {
-		s.failed = append(s.failed, t)
+	if err != nil && !t.joined && !(t.asked && err.Kind == "CancelledError") {
+		s.failed = append(s.failed, t) // (not a task that ended as it was asked to)
 	}
 	if s.live == 0 && s.main.waitsAll {
 		s.main.waitsAll = false
@@ -433,9 +461,11 @@ func (vm *VM) waitHere() error {
 	s := vm.tasks()
 	me := vm.CurrentTask()
 	me.inPlace = true
+	s.inPlace = append(s.inPlace, me)
 	var under []*Task // woken, but waiting in place under me
 	defer func() {
 		me.inPlace = false
+		s.inPlace = s.inPlace[:len(s.inPlace)-1]
 		s.pushFront(under)
 	}()
 	for {
@@ -455,7 +485,7 @@ func (vm *VM) waitHere() error {
 			}
 			continue
 		}
-		if len(s.timers) > 0 || s.pending > 0 {
+		if s.canWake(me) {
 			if err := vm.idle(); err != nil {
 				return err
 			}
@@ -467,6 +497,26 @@ func (vm *VM) waitHere() error {
 		}
 		return nil // (me is not waiting: nothing to do)
 	}
+}
+
+// canWake reports whether a timer or the end of an Await could still make
+// a task run that can run while me waits in place: me, or one that does
+// not wait in place under me (those wait for me's wait to end anyway).
+func (s *sched) canWake(me *Task) bool {
+	s.dropStale()
+	stuck := func(t *Task) bool { return t.inPlace && t != me }
+	for _, tm := range s.timers {
+		if tm.t.Waiting(tm.seq) && !stuck(tm.t) {
+			return true
+		}
+	}
+	pending := s.pending
+	for _, t := range s.inPlace {
+		if stuck(t) {
+			pending -= t.awaits
+		}
+	}
+	return pending > 0
 }
 
 // deadlockOver is the DeadlockError of me, which waits in place, when
@@ -533,6 +583,7 @@ func (vm *VM) RunTasks() error {
 			}
 			continue
 		}
+		s.dropStale()
 		if len(s.timers) > 0 || s.pending > 0 {
 			if err := vm.idle(); err != nil {
 				return err
@@ -568,12 +619,8 @@ func (vm *VM) TaskAlive(id int) bool {
 	if vm.sched == nil || id == 0 {
 		return true
 	}
-	for t := range vm.sched.alive {
-		if t.id == id {
-			return true
-		}
-	}
-	return false
+	_, ok := vm.sched.alive[id]
+	return ok
 }
 
 // TaskView is what a debugger shows of a task.
@@ -616,7 +663,7 @@ func (vm *VM) TaskList() []TaskView {
 	for _, t := range s.runq[s.head:] {
 		add(t)
 	}
-	for t := range s.alive {
+	for _, t := range s.alive {
 		add(t)
 	}
 	slices.SortFunc(ts, func(a, b *Task) int { return a.id - b.id })
@@ -652,10 +699,8 @@ func (vm *VM) InTask(id int, f func()) bool {
 	case id == 0:
 		th = vm.sched.main.th
 	default:
-		for t := range vm.sched.alive {
-			if t.id == id {
-				th = t.th
-			}
+		if t := vm.sched.alive[id]; t != nil {
+			th = t.th
 		}
 	}
 	if th == nil {

@@ -146,9 +146,10 @@ type VM struct {
 	genResult value.Value     // what run returns with errGenReturn, and the stack depth then
 	genSP     int
 
-	root  *thread      // the main thread: where Go calls in
-	sched *sched       // the tasks (task.go); nil until a task is made or waits
-	async chan awaited // the ends of the fns of Await (await.go)
+	root  *thread       // the main thread: where Go calls in
+	sched *sched        // the tasks (task.go); nil until a task is made or waits
+	async chan awaited  // the ends of the fns of Await (await.go)
+	ended chan struct{} // closed by End: an fn that ends later sends nothing
 
 	// WaitTasks makes Run wait, when main returns, until all tasks have
 	// ended (kukel run -tasks wait); without it they are dropped, unless
@@ -441,6 +442,23 @@ func (vm *VM) Init() error {
 // it ends, and the Go API's Close.
 func (vm *VM) End() error {
 	vm.reportFailed(vm.stderr)
+	if vm.ended != nil { // the ends of the waits of Go functions that no task takes now
+		select {
+		case <-vm.ended:
+		default:
+			close(vm.ended)
+		}
+		for drained := false; !drained; {
+			select {
+			case a := <-vm.async:
+				if a.err == nil && a.drop != nil {
+					a.drop(a.v)
+				}
+			default:
+				drained = true
+			}
+		}
+	}
 	var first error
 	for _, v := range vm.locals {
 		if e, ok := v.(interface{ End() error }); ok {
@@ -760,7 +778,9 @@ func (vm *VM) callGo(argc int, fn func(args []value.Value) (value.Value, error))
 // small enough to be inlined, with fn.)
 func (vm *VM) callBuiltin(b *value.BuiltinObj, argc int) error {
 	if s := vm.prof; s != nil {
-		s.countGo(b, nil)
+		if !vm.th.armed { // (armed: the call again after a wait, counted already)
+			s.countGo(b, nil)
+		}
 		err := vm.callGo(argc, func(args []value.Value) (value.Value, error) { return b.Fn(vm, args) })
 		vm.afterGo()
 		vm.disarm()
@@ -798,7 +818,9 @@ func (vm *VM) invoke(m *value.MethodObj, recv value.Value, argc int) error {
 // whose path for Kukel code is the common one).
 func (vm *VM) invokeGo(m *value.MethodObj, recv value.Value, argc int) error {
 	if s := vm.prof; s != nil {
-		s.countGo(nil, m)
+		if !vm.th.armed { // (as in callBuiltin)
+			s.countGo(nil, m)
+		}
 		err := vm.invokeGoNow(m, recv, argc)
 		vm.afterGo()
 		vm.disarm()

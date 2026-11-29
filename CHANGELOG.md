@@ -33,6 +33,36 @@ Syntax version 12 and bytecode format 13, as in v1.14: programs and
   client, a client that does not read is dropped (`trysend`) and one idle
   too long is told bye (`net::timedout`); `demo` runs the server and its
   clients in one process. Q121.
+- A task that ends with the `CancelledError` of its own `cancel()` is no
+  longer reported as failed at the end when nobody joins it. Q122.
+- Fixed (cross-check 13, Q122):
+  - A task woken from a wait could lose what it waited for to a task
+    that ran first: `readline` gave it `""` (the other task took its
+    line), and a second `accept`, UDP `receive` or zmq `receive` could
+    wait for ever. The resource now stays the woken task's until it takes
+    what came.
+  - A cancelled wait with a time (`task::sleep`, `alt`'s timeout) kept
+    the scheduler waiting until that time: a deadlock was reported late,
+    and `alt` with a long timeout in a loop kept a timer each. The
+    timers of tasks that wait inside calls from Go under a waiting one
+    no longer put off its `DeadlockError` either.
+  - More than 16 waits of Go functions (`time::sleep` in many tasks)
+    still running when the program ended left goroutines blocked for
+    ever in a Go program that embeds Kukel.
+  - `process` (and `proc::run`) in a task that was already cancelled
+    started the program and never waited for it.
+  - `kukel profile` counted a call that waited (`task::sleep`, `join`,
+    a channel's `recv`) twice.
+  - `kukel debug` and `kukel dap` looked through all tasks at each line
+    while stepping (slow with many tasks).
+  - A generator's `next()` while another task waits in its step names
+    that task ("the generator g is already running: task 1 (f) waits in
+    its step").
+- Docs: `CancelledError` (catchable when it comes from `cancel`) and
+  `DeadlockError` in the tables of error kinds; `task` in README's lists;
+  `-tasks` in README; the `ValueError`s while a task waits on a file,
+  connection, listener, socket or standard input; `alt`'s details;
+  `Close` and `CallContext` with tasks (embedding.md).
 
 ## v1.14.1 (2026-11-29)
 
