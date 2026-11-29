@@ -15,6 +15,28 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.14.0 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.13: programs and
+`.kkc` files work unchanged. A program that relied on the `TypeError` of
+a wait inside a call from Go now waits there instead.
+
+- Tasks may wait inside a call from Go: a `sort` comparator, a
+  generator's `next()`, an event handler, the function of `fs::walk`, any
+  function that Go code calls (also a Go function, such as
+  `events::after(0, task::sleep, 1)`). Such a task waits in place, as
+  `main` always did: it runs the other tasks until its turn comes. The
+  `TypeError` ("cannot wait inside a call from Go") is gone. Q121.
+  - These waits nest: a task woken while another waits in place above it
+    goes on only after that wait. A wait that only such a task could end
+    is a `DeadlockError` that names it (this takes two tasks waiting
+    inside calls from Go at once, `main` counting as one).
+  - A generator's `next()` that waits for something no task can give is
+    now a `DeadlockError`, as any such wait is.
+- `make fuzz` also fuzzes the tasks' scheduler (`FuzzScheduler`): random
+  programs of tasks and channels, checked to end as they may, the same
+  way twice, with each value delivered once and in order. Q121.
+
 ## v1.13.0 (2026-11-29)
 
 Syntax version 12 and bytecode format 13, as in v1.12: programs and
