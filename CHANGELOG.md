@@ -15,6 +15,21 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.11.0 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.10: programs and
+`.kkc` files work unchanged. The profiler knows about tasks: the last
+known limit of tasks from v1.9.0 is gone.
+
+- Fixed: `kukel profile -cpu` counted the time in which every task waits
+  (a task in `time::sleep`, `main` in `join`) as running time; it is now
+  left out, as other waits are. Without `-cpu`, that time shows on the
+  line of the task that was waiting for what came, as a wait shows on its
+  line in a program without tasks. Q121.
+- `kukel profile` (and the Go API's `Profile` report): a list of the time
+  of the tasks by the function they run (`main` for the program's
+  `main`), with how many of them the samples saw. Q121.
+
 ## v1.10.0 (2026-11-29)
 
 Syntax version 12 and bytecode format 13, as in v1.9: programs and
