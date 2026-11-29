@@ -15,6 +15,18 @@ Two kinds of change need care when you upgrade:
 From v1.0.0 on, what keeps working is in
 [docs/compatibility.md](docs/compatibility.md).
 
+## v1.15.1 (2026-11-29)
+
+Syntax version 12 and bytecode format 13, as in v1.15: programs and
+`.kkc` files work unchanged. Documentation only.
+
+- The booklet has a chapter on tasks, 18: taking turns, channels, the
+  waits of other modules, `alt`, a server with a task for each
+  connection, cancelling and errors, `task::wait`, waits inside calls
+  from Go, and when to use tasks, the event loop or workers. Its programs
+  are run by the tests. The chapters after it are one number up (18 to
+  26 are now 19 to 27, also their file names). Q121.
+
 ## v1.15.0 (2026-11-29)
 
 Syntax version 12 and bytecode format 13, as in v1.14: programs and
