@@ -1526,3 +1526,9 @@ interpreter is). `new` of a native class without a constructor is a
 
 The fuzz tests (`make fuzz`) feed mutated files and arbitrary code to the
 loader and run whatever it accepts under a step limit, looking for crashes.
+`FuzzScheduler` (internal/modules/taskmod) makes programs of tasks that
+send, receive, close, `alt`, pass, sleep, cancel, join and spawn on a few
+channels, and checks that each ends (only as it may: normally, with a
+`DeadlockError` or at the step limit), the same way twice, and that the
+channels deliver only what was sent on them, once, and to each task in the
+order the sends started.

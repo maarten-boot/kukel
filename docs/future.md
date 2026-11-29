@@ -2902,6 +2902,15 @@ the cheap wins (bounds checks in the loop, more superinstructions).
 - Fuzzing: the scheduler under the step limit with random spawns and
   channel operations.
 
+*As built* (2026-11-29, branch `task-fuzz`): `FuzzScheduler` in
+internal/modules/taskmod/fuzz_test.go, in `make fuzz` (with `FUZZSLOW`:
+about 1000 programs a second) and so in CI; vm.md §8 says what it checks.
+Three minutes (230 000 programs) found nothing in the scheduler; its two
+first findings were in the test (lines of receivers come in the order they
+run on, not in that of the deliveries; main went on after a joined task's
+`CancelledError`). Not fuzzed: real timeouts and sleeps (they would make
+the runs differ), waiting Go functions, cancelling the interpreter.
+
 ### 16.8 Open questions
 
 - **F-80** When `main` returns: chosen in the program (`return
